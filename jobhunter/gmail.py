@@ -117,6 +117,50 @@ def recent_messages(senders: list[str], days: int, skip_ids: set[str], limit: in
             pass
 
 
+def _drafts_folder(box) -> str:
+    """Gmail's Drafts folder, found by its special flag (its name changes with Gmail's language)."""
+    typ, lines = box.list()
+    for line in lines or []:
+        text = line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line)
+        if "\\Drafts" in text:
+            m = re.search(r'"([^"]+)"\s*$', text) or re.search(r"(\S+)\s*$", text)
+            if m:
+                return m.group(1)
+    return "[Gmail]/Drafts"
+
+
+def save_draft(to: str, subject: str, body: str, attachment: tuple[str, bytes] | None = None) -> str:
+    """Put an email in your Gmail Drafts folder. It is NOT sent: you open Drafts and press Send yourself.
+    Returns its Message-ID."""
+    d = load()
+    if not d:
+        raise GmailError("Gmail isn't connected.")
+    msg = email.message.EmailMessage()
+    msg["From"], msg["Subject"] = d["email"], subject
+    if to.strip():
+        msg["To"] = to
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=d["email"].split("@")[-1])
+    msg.set_content(body)
+    if attachment:
+        name, data = attachment
+        msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
+    box = _imap(d["email"], d["app_password"])
+    try:
+        typ, _ = box.append(_quote(_drafts_folder(box)), "(\\Draft)", imaplib.Time2Internaldate(datetime.now().astimezone()),
+                            msg.as_bytes(policy=email.policy.SMTP))
+        if typ != "OK":
+            raise GmailError("Gmail didn't save the draft.")
+    except imaplib.IMAP4.error as e:
+        raise GmailError(f"Gmail didn't save the draft: {e}") from e
+    finally:
+        try:
+            box.logout()
+        except Exception:
+            pass
+    return msg["Message-ID"]
+
+
 def send(to: str, subject: str, body: str, attachment: tuple[str, bytes] | None = None,
          in_reply_to: str | None = None) -> str:
     """Send one plain-text email. Returns its Message-ID. Callers check the cap, approvals and the Stop button first."""
