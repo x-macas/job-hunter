@@ -610,11 +610,6 @@
   "name": "Haptik"
  },
  {
-  "ats": "freshteam",
-  "slug": "careers.zluri.com",
-  "name": "Zluri"
- },
- {
   "ats": "jobvite",
   "slug": "barracuda-networks-inc",
   "name": "Barracuda"
@@ -732,18 +727,8 @@
  },
  {
   "ats": "freshteam",
-  "slug": "zetwerk",
-  "name": "Zetwerk"
- },
- {
-  "ats": "freshteam",
   "slug": "locus",
   "name": "Locus"
- },
- {
-  "ats": "freshteam",
-  "slug": "smallcase",
-  "name": "smallcase"
  },
  {
   "ats": "zohorecruit",
@@ -891,5 +876,16 @@
   "also": [
    "NK Securities Research"
   ]
+ },
+ {
+  "ats": "keka",
+  "slug": "zluri",
+  "name": "Zluri"
+ },
+ {
+  "ats": "pyjamahr",
+  "slug": "smallcase",
+  "uuid": "2615584222",
+  "name": "smallcase"
  }
 ]

@@ -34,10 +34,10 @@ Playwright (form filling), Gmail over IMAP/SMTP with an app password.
 
 ## Job sources
 
-- 176 company job boards (Greenhouse, including its European site, Lever, Ashby, SmartRecruiters,
+- 175 company job boards (Greenhouse, including its European site, Lever, Ashby, SmartRecruiters,
   Workable, Jobvite, Freshteam, mynexthire, Recruiterbox, Rippling, Kula, Pinpoint, Gem, Recruitee,
   JazzHR, Keka, PyjamaHR, Recruiterflow and Zoho Recruit job pages)
-- 153 company careers sites read directly: Workday (Walmart, Salesforce, Citi, Nvidia, Adobe, ModMed,
+- 154 company careers sites read directly: Workday (Walmart, Salesforce, Citi, Nvidia, Adobe, ModMed,
   Medtronic, Amgen, Eli Lilly...), Oracle Recruiting (JPMorgan, Oracle, Uber, BNY, Kotak...), Amazon,
   Atlassian, Avature (EA, Tesco), Eightfold (Microsoft, Qualcomm, Ericsson...), iCIMS Jibe (AMD, DocuSign,
   Booking.com), SAP's own site, MediaTek's own site and a few companies' own public job lists or plain job

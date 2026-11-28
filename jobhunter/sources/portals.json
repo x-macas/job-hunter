@@ -1511,5 +1511,15 @@
   "list": "https://careers.shiprocket.in/",
   "country": "India",
   "item": "<h5>(?P<title>[^<]+)</h5>\\s*<div class=\"meta\">(?:(?!<h5>).)*?<small>(?P<years>[^<]*)</small>(?:(?!<h5>).)*?<small>(?P<place>[^<]*)</small>(?:(?!<h5>).)*?<a href=\"(?P<link>https://careers\\.shiprocket\\.in/jobs/[a-z0-9-]+/)\">View Job</a>"
+ },
+ {
+  "type": "pagelist",
+  "name": "Zetwerk",
+  "host": "www.zetwerk.com",
+  "list": "https://www.zetwerk.com/careers/",
+  "country": "India",
+  "careers": "https://www.zetwerk.com/careers/",
+  "item": "<h3 class=\"job-title[^\"]*\">(?P<title>[^<]+)</h3>\\s*<p class=\"job-location[^\"]*\">(?P<place>[^<]*)</p>(?:(?!job-listing).)*?href=\"https://zetwerk\\.sensehq\\.com/careers/jobs/(?P<id>\\d+)\"",
+  "page": "https://zetwerk.sensehq.com/careers/jobs/{id}"
  }
 ]
