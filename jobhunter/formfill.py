@@ -113,6 +113,12 @@ def profile_values(prof: dict) -> dict:
     return v
 
 
+def upload_name(full_name: str, what: str) -> str:
+    """The file name the company sees: 'Ravi_Verma_Resume.pdf', not 'resume.pdf' or 'job-12.pdf'."""
+    base = re.sub(r"[^A-Za-z0-9]+", "_", full_name or "").strip("_")
+    return f"{base}_{what}.pdf" if base else f"{what}.pdf"
+
+
 def _pick_option(answer: str, options: list[str]) -> str | None:
     """The option that matches an answer: 'Yes, anywhere' picks 'Yes'."""
     a = answer.strip().lower()
@@ -151,10 +157,12 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if kind == "file":
             if RESUME.search(label) and have_resume:
                 actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
-                                "from": "resume", "label": label})
+                                "from": "resume", "label": label,
+                                "file_name": upload_name(prof.get("full_name", ""), "Resume")})
             elif COVER.search(label) and cover_file:
                 actions.append({"id": f["id"], "kind": "file", "value": str(cover_file),
-                                "from": "cover letter file", "label": label})
+                                "from": "cover letter file", "label": label,
+                                "file_name": upload_name(prof.get("full_name", ""), "Cover_Letter")})
             elif f.get("required"):
                 unanswered.append(label)
             continue
@@ -308,7 +316,12 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
             else:
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 if a["kind"] == "file":
-                    box.set_input_files(a["value"], timeout=5000)
+                    path = Path(a["value"])
+                    box.set_input_files({"name": a.get("file_name") or path.name, "mimeType": "application/pdf",
+                                         "buffer": path.read_bytes()}, timeout=5000)
+                    frame.wait_for_timeout(300)
+                    if not box.evaluate("e => e.files.length"):     # check it really went in
+                        raise RuntimeError("file not attached")
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
                 elif a["kind"] == "checkbox":
@@ -371,7 +384,7 @@ def run(job_id: int) -> str:
             pass
         resume = tailor.resume_for(job_id)
         totals = {"filled": 0, "looks": 0}
-        unanswered, left = [], []
+        unanswered, left, attached, not_attached = [], [], [], []
 
         def look() -> int:
             """Fill the boxes that are new since the last look. Returns how many got filled."""
@@ -389,6 +402,9 @@ def run(job_id: int) -> str:
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file)
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
+                    for a in actions:
+                        if a["kind"] == "file":
+                            (not_attached if a["label"] in missed else attached).append(a["file_name"])
                     unanswered.extend(un + missed)
                     left.extend(lf)
                     for a in actions:
@@ -400,6 +416,9 @@ def run(job_id: int) -> str:
         def note_it() -> str:
             filled, ticks = totals["filled"], list(dict.fromkeys(left))
             msg = (f"Filled {filled} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
+                   + (f" Attached: {', '.join(dict.fromkeys(attached))}." if attached else "")
+                   + (f" Couldn't attach {', '.join(dict.fromkeys(not_attached))}: attach it yourself."
+                      if not_attached else "")
                    + (f" Tick these yourself: {'; '.join(ticks[:5])}." if ticks else "")
                    + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "

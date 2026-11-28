@@ -37,3 +37,8 @@ def test_make_builds_a_private_pdf():
     assert [p.name for p in again.parent.iterdir()] == ["Ravi_K_Verma_Cover_Letter.pdf"]
     with pytest.raises(tailor.TailorError):
         coverfile.make(8, "  ", "Ravi")
+
+
+def test_upload_names():
+    assert formfill.upload_name("Ravi Kumar Verma", "Resume") == "Ravi_Kumar_Verma_Resume.pdf"
+    assert formfill.upload_name("", "Cover_Letter") == "Cover_Letter.pdf"

@@ -231,6 +231,7 @@ def test_browser_fills_but_never_submits(tmp_path, monkeypatch):
         assert page.is_checked("input[name=rel][value=y]")
         assert page.eval_on_selector("#np", "e => e.value") == "Immediate"
         assert page.eval_on_selector("#cv", "e => e.files.length") == 1
+        assert page.eval_on_selector("#cv", "e => e.files[0].name") == "Asha_Kumari_Rao_Resume.pdf"
         assert not page.is_checked("#ok")                          # consent left for you
         assert page.input_value("#pw") == ""
         assert page.title() != "SUBMITTED"                         # never submitted
