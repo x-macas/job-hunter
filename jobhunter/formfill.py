@@ -39,6 +39,7 @@ from .config import DATA_DIR, PROJECT_DIR, RESUME_PATH, write_private_file
 PROFILE_DIR = DATA_DIR / "browser-profile"
 LOCK = DATA_DIR / "formfill.lock"
 LOG = DATA_DIR / "formfill.log"
+PID_FILE = DATA_DIR / "formfill.pid"     # the open form window's helper, so Fill can replace it
 PAGES_DIR = DATA_DIR / "formfill-pages"   # form layouts seen (labels only)
 WAIT_FOR_YOU = 45 * 60  # seconds the window stays open for you before the helper quits
 LOOK_EVERY_MS = 2000    # how often it looks for new boxes while the window is open
@@ -128,6 +129,35 @@ def busy() -> bool:
             return True
         fcntl.flock(f, fcntl.LOCK_UN)
     return False
+
+
+def _running_pid() -> int | None:
+    """The helper's process number, only if that process really is our form filler."""
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+    except (OSError, ValueError):
+        return None
+    return pid if b"jobhunter.formfill" in cmd else None
+
+
+def stop_running(wait_s: float = 8.0) -> bool:
+    """Close the open form window (its helper and its browser). True when nothing is running after."""
+    import os
+    import signal
+    pid = _running_pid()
+    if pid is not None:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)          # the helper started its own group: this closes its browser too
+            except ProcessLookupError:
+                break
+            end = time.time() + wait_s / 2
+            while time.time() < end and _running_pid() is not None:
+                time.sleep(0.2)
+            if _running_pid() is None:
+                break
+    return not busy()
 
 
 def start(job_id: int) -> None:
@@ -898,7 +928,12 @@ def main(argv: list[str]) -> int:
         except BlockingIOError:
             print("A form is already open. Close that window first.")
             return 0
-        print(run(int(argv[1])), flush=True)
+        import os
+        write_private_file(PID_FILE, str(os.getpid()).encode())
+        try:
+            print(run(int(argv[1])), flush=True)
+        finally:
+            PID_FILE.unlink(missing_ok=True)
     return 0
 
 

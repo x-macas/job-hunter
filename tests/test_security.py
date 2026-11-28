@@ -143,3 +143,28 @@ def test_reset_password_from_terminal(app, client, monkeypatch):
     assert r.status_code == 302 and "/login" not in r.headers["Location"]
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     assert reset_password.main() == 2                                     # no terminal: refuses
+
+
+def test_fill_again_closes_only_our_own_helper(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import time
+
+    from jobhunter import formfill
+    monkeypatch.setattr(formfill, "PID_FILE", tmp_path / "formfill.pid")
+    monkeypatch.setattr(formfill, "LOCK", tmp_path / "formfill.lock")
+    # something else on the laptop: never touched, even if the pid file names it
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    formfill.PID_FILE.write_text(str(other.pid))
+    assert formfill._running_pid() is None and formfill.stop_running(wait_s=1)
+    assert other.poll() is None
+    other.kill()
+    # our helper (its command line says jobhunter.formfill): closed
+    ours = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "jobhunter.formfill"],
+                            start_new_session=True)
+    formfill.PID_FILE.write_text(str(ours.pid))
+    time.sleep(0.2)
+    assert formfill._running_pid() == ours.pid
+    assert formfill.stop_running(wait_s=4)
+    ours.wait(timeout=5)
+    assert ours.returncode is not None

@@ -114,14 +114,16 @@ def fill_form(job_id):
     if job is None:
         return redirect(url_for("pages.today"))
     st = formfill.status()
+    was_open = st["ready"] and formfill.busy()
     if not st["ready"]:
         flash(st["why"], "error")
-    elif formfill.busy():
-        flash("A form window is already open. Close it first.", "error")
+    elif was_open and not formfill.stop_running():
+        flash("A form window is still open and couldn't be closed. Close it yourself, then press Fill again.", "error")
     else:
         formfill.start(job_id)
         activity.log(db, "apply", f"Form filler opened for {job['title']} at {job['company']}.")
-        flash("A separate browser window is opening with the form. Check every box, then press Submit yourself. "
+        flash(("Closed the old form window. " if was_open else "")
+              + "A separate browser window is opening with the form. Check every box, then press Submit yourself. "
               "Reload this page after to see what it couldn't fill.")
     return redirect(url_for("pages.apply_job", job_id=job_id))
 
