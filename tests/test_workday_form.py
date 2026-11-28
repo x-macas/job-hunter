@@ -305,3 +305,33 @@ def test_skills_already_there_are_not_added_again():
                "current": "Java (Programming Language), Google Firebase"}]
     actions, _, _ = formfill.plan(fields, {"form_skills": "Java, Firebase, Python"}, [], "", "A", "B", 0.6, False)
     assert actions[0]["kind"] == "skills" and actions[0]["alts"] == ["Python"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_phone_without_leading_zero(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "phone.html"
+    page_file.write_text("""<!doctype html><html><body><form>
+ <div><label for="p1">Phone Number*</label><input id="p1" value="09876543210"></div>
+ <div><label for="p2">Mobile Number</label><input id="p2" value="+91 98765 43210"></div>
+ <div><label for="p3">Phone</label><input id="p3"></div>
+ <div><label for="p4">Contact Number</label><input id="p4" value="9123456789"></div>
+ <div><label for="p5">WhatsApp</label><input id="p5"></div>
+ </form><script>
+ // p5 behaves like a box that formats the number its own way when you leave it
+ document.getElementById('p5').addEventListener('blur', e => { if (!e.target.value.startsWith('0')) e.target.value = '0' + e.target.value; });
+ </script></body></html>""")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        actions, _, _ = formfill.plan(fields, {"phone": "9876543210"}, [], "", "A", "B", 0.6, False)
+        _, missed = formfill.apply_actions(page, fields, actions)
+        assert page.input_value("#p1") == "9876543210" and page.input_value("#p2") == "9876543210"
+        assert page.input_value("#p3") == "9876543210"
+        assert page.input_value("#p4") == "9123456789"            # a different number: never changed
+        assert missed == ["WhatsApp (the site keeps adding a 0 or +91 in front)"]
+        browser.close()

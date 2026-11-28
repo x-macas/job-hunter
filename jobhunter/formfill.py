@@ -386,7 +386,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if not re.match(r"\s*yes\b", value, re.I):
                 continue
             value = "check"
-        actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label})
+        actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label, "key": key})
     return actions, list(dict.fromkeys(unanswered)), list(dict.fromkeys(left))
 
 
@@ -745,6 +745,30 @@ def add_blocks(frame, want: dict, clicks: dict) -> list[str]:
     return pressed
 
 
+def _digits(text: str) -> str:
+    return re.sub(r"\D", "", text or "")
+
+
+def _same_phone_with_prefix(shown: str, phone: str) -> bool:
+    """The box shows your own number, but with a 0 or a country code in front ("07240...", "+91 7240...")."""
+    d, p = _digits(shown), _digits(phone)
+    return bool(p) and d != p and d.endswith(p) and d[: len(d) - len(p)] in ("0", "91", "091", "0091")
+
+
+def _type_phone(frame, box, phone: str) -> None:
+    box.fill("", timeout=3000)
+    box.fill(phone, timeout=3000)
+    frame.wait_for_timeout(300)
+    if _same_phone_with_prefix(box.input_value(timeout=2000), phone):   # some boxes reformat as you type
+        box.fill("", timeout=3000)
+        box.press_sequentially(phone, delay=40, timeout=5000)
+    try:
+        box.blur(timeout=2000)
+    except Exception:
+        pass
+    frame.wait_for_timeout(300)
+
+
 def _upload_took(frame, box, name: str) -> bool:
     """The file is in the box, or the page now shows its name (Workday takes the file and empties the box)."""
     for _ in range(8):
@@ -807,8 +831,19 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     box.select_option(label=a["value"], timeout=3000)
                 elif a["kind"] == "checkbox":
                     box.check(timeout=3000)
+                elif a.get("key") == "phone" and _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
+                    # Your own number with a 0 or +91 in front: put the plain number in.
+                    _type_phone(frame, box, a["value"])
+                    if _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
+                        missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
+                        continue
                 elif box.input_value(timeout=2000).strip():   # never overwrite what's there
                     pass
+                elif a.get("key") == "phone":
+                    _type_phone(frame, box, a["value"])
+                    if _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
+                        missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
+                        continue
                 elif a["kind"] == "date":
                     # Date parts want real key presses. No click: Workday lays a cover over these boxes,
                     # so focus the box itself and type.
