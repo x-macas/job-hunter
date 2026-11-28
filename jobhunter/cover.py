@@ -37,6 +37,11 @@ About: {prof.get('about') or '-'}
 Skills: {', '.join(s['skills']) or '-'}
 </candidate>
 
+<their_usual_letter>
+{prof.get('cover_letter') or '-'}
+</their_usual_letter>
+(Their own usual cover letter: match its tone and plain style. Facts still come only from the resume and profile.)
+
 <job>
 Title: {job['title']}
 Company: {job['company']}
@@ -48,6 +53,12 @@ Location: {job['location']}
 Write a cover note for this job in about {s['cover_note_words']} words."""
     answer = ai.ask_json(SYSTEM, prompt, SCHEMA, model=s["cover_note_model"])
     return answer["note"].strip()[:NOTE_MAX]
+
+
+def usual(conn, job) -> str:
+    """Your usual cover letter from the Profile, with this job's company and role put in."""
+    letter = (profile_store.get_all(conn).get("cover_letter") or "").strip()
+    return letter.replace("{company}", job["company"] or "your company").replace("{role}", job["title"] or "this")
 
 
 def get(conn, job_id: int, kind: str = "cover") -> str:

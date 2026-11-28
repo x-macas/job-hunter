@@ -30,7 +30,9 @@ def apply_job(job_id):
     app_row = db.execute("SELECT * FROM applications WHERE job_id = ?", (job_id,)).fetchone()
     unanswered = [q for q in cover.get(db, job_id, "unanswered").splitlines() if q.strip()]
     from . import formfill, outreach, tailor
-    return render_template("apply.html", job=job, app=app_row, note=cover.get(db, job_id),
+    note = cover.get(db, job_id)
+    return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job),
+                           note_is_usual=not note and bool(cover.usual(db, job)),
                            tex=bool(tailor.source()), latex=tailor.compiler() is not None,
                            edits=tailor.saved_edits(db, job_id), tailored=tailor.pdf_path(job_id).exists(),
                            contacts=outreach.contacts_for(db, job_id), kinds=outreach.KINDS,

@@ -103,11 +103,11 @@ def profile_values(prof: dict) -> dict:
           "current_ctc", "notice_period", "relocate", "grad_year", "cgpa", "college", "degree", "city",
           "current_company", "country")}
     parts = v["full_name"].split()
-    v["first_name"] = parts[0] if parts else ""
-    v["last_name"] = " ".join(parts[1:]) if len(parts) > 1 else ""
-    # Used only when the form also has a middle name box: "A B C" -> middle "B", last "C".
+    # Two boxes: "A B C" -> first "A B", last "C". With a middle name box: "A" / "B" / "C".
+    v["first_name"] = " ".join(parts[:-1]) if len(parts) > 1 else (parts[0] if parts else "")
+    v["last_name"] = parts[-1] if len(parts) > 1 else ""
     v["middle_name"] = " ".join(parts[1:-1]) if len(parts) > 2 else ""
-    v["last_only"] = parts[-1] if len(parts) > 1 else ""
+    v["first_only"] = parts[0] if parts else ""
     return v
 
 
@@ -138,7 +138,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
-        pv["last_name"] = pv["last_only"]      # the middle name goes in its own box
+        pv["first_name"] = pv["first_only"]    # the middle name goes in its own box
     actions, unanswered, left = [], [], []
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]
@@ -344,7 +344,7 @@ def run(job_id: int) -> str:
     s = settings_store.get_all(conn)
     prof = profile_store.get_all(conn)
     saved = answer_bank.all_answers(conn)
-    note = cover.get(conn, job_id)
+    note = cover.get(conn, job_id) or cover.usual(conn, job)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.chmod(0o700)
     with sync_playwright() as pw:

@@ -171,13 +171,15 @@
 
 <section class="card stack" id="cover">
   <h2>Cover note</h2>
+  {% if note_is_usual %}<p class="small muted">This is your usual cover letter from the Profile page, with this job's
+    company and role put in. Use it as it is, change it and press Save, or press Write one for a note made for this job.</p>{% endif %}
   <form method="post" action="{{ url_for('pages.cover_note', job_id=job.id) }}" class="stack">
     <input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <label for="note" class="sr-only">Cover note</label>
     <textarea id="note" name="note" rows="9" placeholder="No note yet. Press Write one, or type your own.">{{ note }}</textarea>
     <div class="row">
       <button class="btn pri" name="action" value="save">Save note</button>
-      <button class="btn" name="action" value="write" formnovalidate>{{ 'Write a new one' if note else 'Write one' }}</button>
+      <button class="btn" name="action" value="write" formnovalidate>{{ 'Write a new one' if note and not note_is_usual else 'Write one' }}</button>
     </div>
   </form>
   <p class="small muted">Claude writes it from your resume and the job post. It has no tools and only returns text.</p>

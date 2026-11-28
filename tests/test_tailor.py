@@ -130,3 +130,16 @@ def test_resume_pdf_route_needs_login(client, app):
     client.delete_cookie("jobhunter_session")
     r = client.get("/job/1/resume.pdf")
     assert r.status_code == 302 and "/login" in r.headers["Location"]
+
+
+def test_usual_cover_letter_on_apply_page(logged_in, app):
+    from jobhunter import profile_store
+    from jobhunter.db import get_db
+    job_id = _job(app)
+    with app.app_context():
+        db = get_db()
+        profile_store.put(db, "cover_letter", "Hi {company} team, I'm applying for the {role} role.")
+        db.commit()
+    html = logged_in.get(f"/job/{job_id}/apply").get_data(as_text=True)
+    assert "Hi Razorpay team, I&#39;m applying for the Backend Engineer role." in html
+    assert "your usual cover letter" in html

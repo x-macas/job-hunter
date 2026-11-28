@@ -35,6 +35,8 @@ FIELDS = [
     Field("relocate", "Ready to relocate?", help="For example: Yes, anywhere in India"),
     Field("about", "A few lines about you", "long",
           "Plain words. Used as a base for emails and form answers."),
+    Field("cover_letter", "Your usual cover letter", "long",
+          "Used when a job has no cover note of its own. {company} and {role} are swapped for the job's."),
 ]
 
 BY_KEY = {f.key: f for f in FIELDS}

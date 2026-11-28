@@ -160,7 +160,7 @@ def test_plan_fills_from_profile_answers_and_note():
     saved = [{"id": 7, "question": "Why do you want to join {company}?", "answer": "I like how {company} builds {role}."}]
     actions, unanswered, left = formfill.plan(FIELDS, PROFILE, saved, "My note.", "Acme", "SDE", 0.5, True)
     got = {a["id"]: a["value"] for a in actions}
-    assert got["a"] == "Asha" and got["b"] == "Kumari Rao" and got["c"] == "asha@example.com"
+    assert got["a"] == "Asha Kumari" and got["b"] == "Rao" and got["c"] == "asha@example.com"
     assert got["d"] == "9876543210" and got["f"] == "https://linkedin.com/in/asha"
     assert got["e"].endswith("resume.pdf") and got["g"] == "My note."
     assert got["h"] == "Yes" and got["i"] == "Immediate"
@@ -225,7 +225,7 @@ def test_browser_fills_but_never_submits(tmp_path, monkeypatch):
         actions, unanswered, left = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, True)
         filled, missed = formfill.apply_actions(page, fields, actions)
         assert missed == []
-        assert page.input_value("#fn") == "Asha"
+        assert page.input_value("#fn") == "Asha Kumari"
         assert page.input_value("[name=em]") == "asha@example.com"
         assert page.input_value("[name=ph]") == "111"              # never overwrites what's there
         assert page.is_checked("input[name=rel][value=y]")
@@ -324,7 +324,7 @@ def test_boxes_that_show_up_later_are_filled_once(tmp_path):
         actions, _, _ = formfill.plan(second, PROFILE, [], "", "Acme", "SDE", 0.6, False)
         filled, missed = formfill.apply_actions(page, second, actions)
         assert filled == 3 and missed == []
-        assert page.input_value("[id='applicant[first_name]']") == "Asha"
+        assert page.input_value("[id='applicant[first_name]']") == "Asha Kumari"
         page.fill("[id='applicant[email]']", "")                    # you clear a box on purpose
         assert page.evaluate(formfill.READ_FIELDS_JS, "jh3x") == []  # nothing is looked at twice
         assert page.input_value("[id='applicant[email]']") == ""
@@ -364,8 +364,8 @@ def test_middle_name_box_gets_the_middle_name():
              {"id": "c", "label": "Last Name*", "kind": "text"}]
     actions, _, _ = formfill.plan(three, prof, [], "", "Acme", "SDE", 0.6, False)
     assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "b": "Kumar", "c": "Verma"}
-    two = [three[0], three[2]]                         # no middle name box: it stays with the last name
+    two = [three[0], three[2]]                         # no middle name box: it goes with the first name
     actions, _, _ = formfill.plan(two, prof, [], "", "Acme", "SDE", 0.6, False)
-    assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "c": "Kumar Verma"}
+    assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi Kumar", "c": "Verma"}
     actions, _, _ = formfill.plan(three, {"full_name": "Ravi Verma"}, [], "", "Acme", "SDE", 0.6, False)
     assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "c": "Verma"}   # no middle name to give
