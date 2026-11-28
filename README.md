@@ -140,6 +140,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 git config core.hooksPath .githooks
 .venv/bin/python run.py                    # website at http://jobhunter.localhost:8000 (same as http://127.0.0.1:8000)
+.venv/bin/python -m jobhunter.reset_password   # forgot the password? run this in your own terminal
 .venv/bin/python -m jobhunter.worker daily # find jobs now
 .venv/bin/python -m pytest -q              # run the tests
 sh deploy/install.sh                       # run everything in the background (systemd)

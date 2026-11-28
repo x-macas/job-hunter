@@ -1,3 +1,4 @@
+import pytest
 from conftest import csrf_from, set_password
 
 
@@ -121,3 +122,24 @@ def test_worker_lock_file_is_private(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "make_private_dirs", lambda: None)
     assert worker.main(["worker", "status"]) == 0
     assert oct(lock.stat().st_mode & 0o777) == "0o600"
+
+
+def test_reset_password_from_terminal(app, client, monkeypatch):
+    from jobhunter import reset_password
+    from jobhunter.db import get_db
+    with app.app_context():
+        db = get_db()
+        with pytest.raises(ValueError):
+            reset_password.set_password(db, "short")
+        reset_password.set_password(db, "first-password-1")            # works with no password yet
+        db.execute("UPDATE auth SET failed_count = 3, locked_until = 9e12 WHERE id = 1")
+        db.commit()
+        reset_password.set_password(db, "brand-new-password")          # replaces it and clears the lock
+        row = db.execute("SELECT * FROM auth").fetchone()
+        assert row["failed_count"] == 0 and row["locked_until"] == 0
+        assert "brand-new-password" not in row["password_hash"]
+    token = csrf_from(client, "/login")
+    r = client.post("/login", data={"csrf": token, "password": "brand-new-password"})
+    assert r.status_code == 302 and "/login" not in r.headers["Location"]
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert reset_password.main() == 2                                     # no terminal: refuses
