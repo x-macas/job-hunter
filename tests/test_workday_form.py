@@ -1,0 +1,165 @@
+"""A page built like a Workday application: address, button drop-downs, a search box that
+needs Enter, numbered Work Experience blocks with Month/Year dates, and an Education block."""
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+from jobhunter import formfill
+
+PROFILE = {
+    "full_name": "Ravi Kumar Verma", "email": "ravi@example.com", "phone": "9876543210", "city": "Bhopal",
+    "country": "India", "address_line1": "12 Lake Road", "state": "Madhya Pradesh", "postal_code": "462001",
+    "phone_type": "Mobile", "phone_code": "India (+91)", "college": "National Institute of Technology, Raipur",
+    "degree": "B.Tech, Electronics and Communication Engineering", "degree_level": "Bachelor of Technology, B.Tech",
+    "field_of_study": "Electronics and Communication Engineering", "edu_start_year": "2022", "grad_year": "2026",
+    "cgpa": "7.1",
+    "job1_title": "Data Trainer", "job1_company": "Acme AI", "job1_location": "Remote", "job1_from": "05/2026",
+    "job1_to": "", "job1_desc": "Made coding problems.",
+    "job2_title": "Software Engineer", "job2_company": "Beta Labs", "job2_location": "", "job2_from": "06/2025",
+    "job2_to": "10/2025", "job2_desc": "Built Python tools.",
+}
+
+DATES = """<div><label>{0}</label><div class="dateWrap">
+ <input role="spinbutton" aria-label="Month" id="{1}m" data-automation-id="dateSectionMonth-input">
+ <input role="spinbutton" aria-label="Year" id="{1}y" data-automation-id="dateSectionYear-input"></div></div>"""
+YEAR = """<div><label>{0}</label><div class="dateWrap">
+ <input role="spinbutton" aria-label="Year" id="{1}" data-automation-id="dateSectionYear-input"></div></div>"""
+
+
+def job_block(n):
+    return f"""<div role="group" aria-labelledby="we{n}"><h4 id="we{n}">Work Experience {n}</h4>
+ <div><label for="t{n}">Job Title*</label><input id="t{n}"></div>
+ <div><label for="c{n}">Company*</label><input id="c{n}"></div>
+ <div><label for="l{n}">Location</label><input id="l{n}"></div>
+ <div><label><input type="checkbox" id="cur{n}"> I currently work here</label></div>
+ {DATES.format("From*", f"f{n}")}
+ {DATES.format("To", f"to{n}")}
+ <div><label for="d{n}">Role Description</label><textarea id="d{n}"></textarea></div></div>"""
+
+
+WORKDAY_LIKE = f"""<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+<h3>My Information</h3>
+<div><label for="a1">Address Line 1*</label><input id="a1"></div>
+<div><label for="city">City*</label><input id="city"></div>
+<div><label for="st">State*</label><button type="button" id="st" aria-haspopup="listbox">Select One</button></div>
+<div><label for="pc">Postal Code*</label><input id="pc"></div>
+<div><label for="pdt">Phone Device Type*</label><button type="button" id="pdt" aria-haspopup="listbox">Select One</button></div>
+<div><label for="cpc">Country Phone Code*</label><input id="cpc" data-automation-id="searchBox"></div>
+<div><label for="pn">Phone Number*</label><input id="pn"></div>
+<div><label for="ext">Phone Extension</label><input id="ext"></div>
+<h3>Work Experience</h3>
+{job_block(1)}
+{job_block(2)}
+<h3>Education</h3>
+<div role="group" aria-labelledby="ed1"><h4 id="ed1">Education 1</h4>
+ <div><label for="sch">School or University*</label><input id="sch" data-automation-id="searchBox"></div>
+ <div><label for="deg">Degree*</label><button type="button" id="deg" aria-haspopup="listbox">Select One</button></div>
+ <div><label for="fos">Field of Study</label><input id="fos" data-automation-id="searchBox"></div>
+ <div><label for="gpa">Overall Result (GPA)</label><input id="gpa"></div>
+ {YEAR.format("From", "ey1")}
+ {YEAR.format("To (Actual or Expected)", "ey2")}
+</div>
+<div><label for="web">LinkedIn Profile</label><input id="web"></div>
+<button type="submit">Submit</button>
+</form>
+<script>
+const LISTS = {{st: ['Maharashtra', 'Madhya Pradesh', 'Manipur'], pdt: ['Home', 'Mobile', 'Work'],
+               deg: ["Bachelor's Degree", "Bachelor of Technology", "Master's Degree"]}};
+document.querySelectorAll('button[aria-haspopup=listbox]').forEach(b => b.addEventListener('click', () => {{
+  const ul = document.createElement('ul'); ul.setAttribute('role', 'listbox');
+  LISTS[b.id].forEach(o => {{ const li = document.createElement('li'); li.setAttribute('role', 'option'); li.textContent = o;
+    li.addEventListener('click', () => {{ b.textContent = o; ul.remove(); }}); ul.appendChild(li); }});
+  document.body.appendChild(ul);
+}}));
+const PROMPTS = {{cpc: ['India (+91)', 'Indonesia (+62)'], sch: ['National Institute of Technology Raipur', 'NIT Rourkela'],
+                 fos: ['Electronics and Communication Engineering', 'Computer Science']}};
+document.querySelectorAll('[data-automation-id=searchBox]').forEach(i => i.addEventListener('keydown', e => {{
+  if (e.key !== 'Enter') return;
+  const box = document.createElement('div');
+  PROMPTS[i.id].filter(o => o.toLowerCase().startsWith(i.value.toLowerCase().slice(0, 3))).forEach(o => {{
+    const d = document.createElement('div'); d.setAttribute('data-automation-id', 'promptOption'); d.textContent = o;
+    d.addEventListener('click', () => {{ i.dataset.picked = o; box.remove(); }}); box.appendChild(d); }});
+  document.body.appendChild(box);
+}}));
+</script></body></html>"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_workday_like_form(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "workday.html"
+    page_file.write_text(WORKDAY_LIKE)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        by_label = {}
+        for f in fields:
+            by_label.setdefault(f["label"], f)   # first one with that label
+        assert by_label["From* Month"]["section"] == "Work Experience 1"
+        assert by_label["State*"]["kind"] == "listbutton" and by_label["From* Month"]["kind"] == "date"
+        assert by_label["LinkedIn Profile"]["section"] == ""         # below the blocks, not part of one
+        actions, unanswered, _ = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, False)
+        filled, missed = formfill.apply_actions(page, fields, actions)
+        assert missed == [] and unanswered == []       # job 2 has no location: left empty, not required
+        val = lambda sel: page.input_value(sel)
+        assert val("#a1") == "12 Lake Road" and val("#city") == "Bhopal" and val("#pc") == "462001"
+        assert page.inner_text("#st") == "Madhya Pradesh" and page.inner_text("#pdt") == "Mobile"
+        assert page.eval_on_selector("#cpc", "e => e.dataset.picked") == "India (+91)"
+        assert val("#pn") == "9876543210" and val("#ext") == ""
+        # job 1 still going: "currently work here" ticked, no end date
+        assert val("#t1") == "Data Trainer" and val("#c1") == "Acme AI" and val("#l1") == "Remote"
+        assert page.is_checked("#cur1") and val("#f1m") == "05" and val("#f1y") == "2026"
+        assert val("#to1m") == "" and val("#d1") == "Made coding problems."
+        # job 2 ended
+        assert val("#t2") == "Software Engineer" and not page.is_checked("#cur2")
+        assert val("#f2m") == "06" and val("#to2m") == "10" and val("#to2y") == "2025" and val("#l2") == ""
+        # education
+        assert page.eval_on_selector("#sch", "e => e.dataset.picked") == "National Institute of Technology Raipur"
+        assert page.inner_text("#deg") == "Bachelor of Technology"
+        assert page.eval_on_selector("#fos", "e => e.dataset.picked") == "Electronics and Communication Engineering"
+        assert val("#gpa") == "7.1" and val("#ey1") == "2022" and val("#ey2") == "2026"
+        assert page.title() != "SUBMITTED"
+        browser.close()
+
+
+def test_chosen_dropdown_is_left_alone():
+    fields = [{"id": "a", "kind": "listbutton", "label": "State*", "current": "Maharashtra"},
+              {"id": "b", "kind": "listbutton", "label": "Phone Device Type*", "current": "Select One"}]
+    actions, _, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, False)
+    assert [a["id"] for a in actions] == ["b"]
+
+
+def test_known_box_does_not_borrow_an_unrelated_answer():
+    saved = [{"id": 1, "question": "Address of the office you prefer?", "answer": "Pune"}]
+    fields = [{"id": "a", "kind": "text", "label": "Address Line 1*", "required": True}]
+    actions, unanswered, _ = formfill.plan(fields, {}, saved, "", "A", "B", 0.3, False)
+    assert actions == [] and unanswered == ["Address Line 1*"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_never_submits_through_dropdowns_or_enter(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "trap.html"
+    page_file.write_text("""<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+ <div><label for="st">State</label><button id="st" aria-haspopup="listbox">Select One</button></div>
+ <div><label for="cc">Country Phone Code</label><input id="cc" role="combobox"></div>
+ <div><label for="sb">School or University</label><input id="sb" data-automation-id="searchBox"></div>
+ </form></body></html>""")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        assert [f["label"] for f in fields] == ["Country Phone Code", "School or University"]  # submit-type button skipped
+        actions, _, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, False)
+        formfill.apply_actions(page, fields, actions)      # no options appear: both are cleared and left
+        page.wait_for_timeout(300)
+        assert page.title() != "SUBMITTED"
+        browser.close()

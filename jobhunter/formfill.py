@@ -26,6 +26,7 @@ answer for next time.
 
 import fcntl
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -33,11 +34,12 @@ import time
 from pathlib import Path
 
 from . import answers as answer_bank
-from .config import DATA_DIR, PROJECT_DIR, RESUME_PATH
+from .config import DATA_DIR, PROJECT_DIR, RESUME_PATH, write_private_file
 
 PROFILE_DIR = DATA_DIR / "browser-profile"
 LOCK = DATA_DIR / "formfill.lock"
 LOG = DATA_DIR / "formfill.log"
+PAGES_DIR = DATA_DIR / "formfill-pages"   # form layouts seen (labels only)
 WAIT_FOR_YOU = 45 * 60  # seconds the window stays open for you before the helper quits
 LOOK_EVERY_MS = 2000    # how often it looks for new boxes while the window is open
 LABEL_MAX = 300
@@ -49,7 +51,15 @@ PROFILE_RULES = [
     (r"\blast\s*name|\bsurname|\bfamily\s*name", "last_name"),
     (r"^\s*(full\s*)?name\s*\*?\s*$|\byour\s+name\b|\bfull\s*name|\blegal\s*name", "full_name"),
     (r"e-?mail", "email"),
+    (r"country\s*phone\s*code|phone\s*country|country\s*(calling\s*|dial(l?ing)?\s*)?code|dial(l?ing)?\s*code",
+     "phone_code"),
+    (r"phone\s*(device\s*)?type|type\s+of\s+phone|device\s*type", "phone_type"),
+    (r"\bextension\b", "none"),              # a phone extension box: leave it empty
     (r"phone|mobile|contact\s*number|whatsapp", "phone"),
+    (r"address\s*line\s*2|address\s*2\b", "address_line2"),
+    (r"address\s*line\s*1|address\s*1\b|street|^\s*(home\s*|current\s*|postal\s*|residential\s*)?address\s*\*?\s*$",
+     "address_line1"),
+    (r"postal|zip|pin\s*code|pincode|post\s*code", "postal_code"),
     (r"linked\s*in", "linkedin_url"),
     (r"git\s*hub", "github_url"),
     (r"social\s*network|web\s*links|links?\s+to\s+(see\s+)?(some\s+of\s+)?your\s+work", "github_url"),
@@ -61,11 +71,36 @@ PROFILE_RULES = [
     (r"graduation\s*(year|date)|year\s*of\s*(passing|graduation)|passing\s*year", "grad_year"),
     (r"\bc?gpa\b|\bcgpa\b", "cgpa"),
     (r"college|university|school\s*name|institut", "college"),
-    (r"degree|qualification|field\s*of\s*study|major|branch", "degree"),
+    (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
+    (r"degree|qualification", "degree"),
     (r"current\s*(company|employer|organi[sz]ation)", "current_company"),
     (r"country(?!.*(citizen|passport|nationality))", "country"),
-    (r"current\s*(city|location)|^\s*(city|location)\s*\*?\s*$|where\s+do\s+you\s+live|^\s*location\b", "city"),
+    (r"^\s*state\b|state\s*/\s*province|province|^\s*region\b", "state"),
+    (r"current\s*(city|location)|^\s*(city|town|location)\b\s*\*?\s*$|where\s+do\s+you\s+live|^\s*location\b", "city"),
 ]
+
+# Inside a "Work Experience 2" block: (pattern, part of job 2). First match wins.
+JOB_RULES = [
+    (r"description|responsibilit|what\s+you\s+did|summary|duties", "desc"),
+    (r"currently\s+work|current(ly)?\s+(job|role|employ)|still\s+work|i\s+work\s+here", "current"),
+    (r"title|position|designation|role\b", "title"),
+    (r"company|employer|organi[sz]ation", "company"),
+    (r"location|city|place", "location"),
+    (r"^\s*(from|start)|start\s*date|date\s*from", "from"),
+    (r"^\s*(to|end)\b|end\s*date|date\s*to", "to"),
+]
+# Inside an "Education 1" block.
+EDU_RULES = [
+    (r"school|university|college|institut", "college"),
+    (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
+    (r"degree|qualification", "degree"),
+    (r"gpa|grade|overall\s*result|percentage|score|marks", "cgpa"),
+    (r"^\s*(from|start)|first\s*year|start\s*(date|year)", "edu_start_year"),
+    (r"^\s*(to|end)\b|last\s*year|end\s*(date|year)|graduat|expected", "grad_year"),
+]
+SECTION = re.compile(r"(work\s*experience|employment(\s*history)?|experience|education)\D{0,3}(\d+)", re.I)
+DATE_PART = re.compile(r"\b(month|year|mm|yyyy)\b", re.I)
+PLACEHOLDER = re.compile(r"^\s*(select(\s+one)?|choose(\s+one)?|please\s+select|--+|\.\.\.)?\s*\.{0,3}\s*$", re.I)
 NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature", re.I)
 CONSENT = re.compile(r"\bi\s+(agree|accept|consent|confirm|acknowledge|certify)|privacy\s*policy|terms|consent", re.I)
 RESUME = re.compile(r"resume|\bcv\b|curriculum", re.I)
@@ -103,7 +138,9 @@ def profile_values(prof: dict) -> dict:
     v = {k: (prof.get(k) or "").strip() for k in
          ("full_name", "email", "phone", "linkedin_url", "github_url", "portfolio_url", "expected_ctc",
           "current_ctc", "notice_period", "relocate", "grad_year", "cgpa", "college", "degree", "city",
-          "current_company", "country")}
+          "current_company", "country", "address_line1", "address_line2", "state", "postal_code",
+          "phone_type", "phone_code", "degree_level", "field_of_study", "edu_start_year")}
+    v["none"] = ""
     parts = v["full_name"].split()
     # Two boxes: "A B C" -> first "A B", last "C". With a middle name box: "A" / "B" / "C".
     v["first_name"] = " ".join(parts[:-1]) if len(parts) > 1 else (parts[0] if parts else "")
@@ -140,6 +177,55 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
     return best if score >= 0.6 else None
 
 
+SKIP = object()   # a box left alone on purpose (not a question we failed to answer)
+
+
+def _degree_alts(pv: dict) -> list[str]:
+    """Words to look for in a degree list: your 'Degree level' words, then the full degree."""
+    words = [w.strip() for w in pv.get("degree_level", "").split(",") if w.strip()]
+    return words + ([pv["degree"]] if pv.get("degree") else [])
+
+
+def _date_part(raw: str, label: str) -> str:
+    """'06/2026' for a box labelled 'From Month' is '06', for 'From Year' it's '2026'."""
+    part = DATE_PART.search(label)
+    if not part or "/" not in raw:
+        return raw
+    month, year = raw.split("/", 1)
+    return month if part.group(1).lower() in ("month", "mm") else year
+
+
+def _section_value(sec, label: str, prof: dict, pv: dict):
+    """What goes in a box inside a numbered block ('Work Experience 2', 'Education 1').
+    Returns (value, key) with value None when the Profile doesn't have it, None when the box
+    isn't one we know, or SKIP to leave the box alone."""
+    n = int(sec.group(3))
+    if sec.group(1).lower().startswith("edu"):
+        key = next((k for p, k in EDU_RULES if re.search(p, label, re.I)), None)
+        if key is None:
+            return None
+        if n != 1:
+            return SKIP                   # only one college is in the Profile
+        if key in ("edu_start_year", "grad_year") and DATE_PART.search(label) and \
+                DATE_PART.search(label).group(1).lower() in ("month", "mm"):
+            return SKIP                   # the Profile has years only
+        return (pv.get(key) or None, key)
+    key = next((k for p, k in JOB_RULES if re.search(p, label, re.I)), None)
+    job = {k: (prof.get(f"job{n}_{k}") or "").strip() for k in ("title", "company", "location", "from", "to", "desc")}
+    if key is None:
+        return None
+    if not job["title"]:
+        return SKIP                       # no such job in the Profile: leave this block to you
+    still_there = not job["to"]
+    if key == "current":
+        return ("Yes", key) if still_there else SKIP
+    if key == "to" and still_there:
+        return SKIP
+    if key in ("from", "to"):
+        return (_date_part(job[key], label) if job[key] else None, key)
+    return (job[key] or None, key)
+
+
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
          cover_file=None) -> tuple[list[dict], list[str], list[str]]:
@@ -169,27 +255,49 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if kind == "checkbox" and CONSENT.search(label):
             left.append(label)
             continue
-        value, source = None, None
+        if kind == "listbutton" and not PLACEHOLDER.match(f.get("current") or ""):
+            continue                                  # a choice is already made: leave it
+        value, source, alts, rule = None, None, None, None
         if kind == "textarea" and COVER.search(label):
             value, source = (cover_note or None), "cover note"
-        if value is None:
+        sec = SECTION.search(f.get("section") or "")
+        got = None
+        if value is None and sec:
+            got = _section_value(sec, label, prof, pv)
+            if got is SKIP:
+                continue
+            if got is not None:
+                value, source, key = got[0], f"{sec.group(1).lower()} {sec.group(3)}", got[1]
+                if key == "degree" and value:
+                    alts = _degree_alts(pv)
+        if value is None and got is None:
             for pattern, key in PROFILE_RULES:
                 if re.search(pattern, label, re.I):
+                    if key == "none":
+                        value = SKIP
+                        break
+                    rule = pattern
                     value, source = (pv.get(key) or None), "profile"
+                    if key == "degree":
+                        alts = _degree_alts(pv)
                     break
-        if value is None:
+            if value is SKIP:
+                continue
+        if value is None and got is None:
             row, _score = answer_bank.best(label, saved, min_score)
-            if row is not None:
+            # A box we know (like "Address line 1") only takes a saved answer to the same kind of question.
+            if row is not None and (rule is None or re.search(rule, row["question"], re.I)):
                 value, source = answer_bank.fill(row["answer"], company, role), f"answer #{row['id']}"
         if value is None:
-            if f.get("required") or kind in ("textarea", "select", "radio"):
+            if f.get("required") or kind in ("textarea", "select", "radio", "listbutton"):
                 unanswered.append(label)
             continue
-        if kind == "combobox":
-            actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label})
+        alts = alts or [value]
+        if kind in ("combobox", "listbutton"):     # the choices only show up after a click
+            actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label})
             continue
         if kind in ("select", "radio"):
-            option = _pick_option(value, f.get("options") or [])
+            option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
             if option is None:
                 unanswered.append(label)
                 continue
@@ -216,7 +324,8 @@ READ_FIELDS_JS = r"""
   const WEAK = /^(attach|upload|browse|choose( a)? file|select|select\.\.\.|type your response|start typing\.*)?\s*[*✱]?$/i;
   // The question text for a box: its own label first, else the nearest container's label.
   // Climb only while the container holds no other box, so we never borrow another question's label.
-  const others = (p, el) => [...p.querySelectorAll('input:not([type=hidden]), select, textarea')]
+  const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"]';
+  const others = (p, el) => [...p.querySelectorAll(BOXES)]
     .some(x => x !== el && !(el.type === 'radio' && x.type === 'radio' && x.name === el.name));
   const near = el => {
     let p = el.parentElement;
@@ -240,11 +349,44 @@ READ_FIELDS_JS = r"""
     if (!t || WEAK.test(t)) t = near(el) || t;
     if (!t || WEAK.test(t)) t = (t + ' ' + (el.id || el.getAttribute('name') || '').replace(/[_-]+/g, ' ')).trim();
     if (!t) t = el.getAttribute('placeholder') || '';
+    if (DATE.test(t)) { const g = groupLabel(el); if (g) t = g + ' ' + t; }   // "Month" -> "From Month"
     return t;
   };
+  // A date split into Month / Year boxes: the label of the whole date ("From", "To").
+  const DATE = /^(month|year|day|mm|yyyy|dd)\s*[*✱]?$/i;
+  const groupLabel = el => {
+    let p = el.parentElement;
+    for (let i = 0; i < 6 && p; i++, p = p.parentElement) {
+      for (const l of p.querySelectorAll('legend, label')) {
+        if (l.contains(el) || l.querySelector('input, select, textarea')) continue;
+        const t = text(l);
+        if (t && !DATE.test(t) && !WEAK.test(t)) return t;
+      }
+    }
+    return '';
+  };
+  // A numbered block the box sits in, like "Work Experience 2" or "Education 1".
+  const SECTION = /(work\s*experience|employment|experience|education)\D{0,3}\d+/i;
+  const sectionOf = el => {
+    let p = el.parentElement;
+    for (let i = 0; i < 12 && p; i++, p = p.parentElement) {
+      const by = p.getAttribute('aria-labelledby');
+      const named = by ? by.split(/\s+/).map(id => text(document.getElementById(id))).join(' ') : '';
+      if (SECTION.test(named)) return named.match(SECTION)[0];
+      // A heading counts only for a container that holds just one numbered block (not the whole page).
+      const hs = [...p.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], legend')].filter(h => SECTION.test(text(h)));
+      if (hs.length > 1) return '';
+      if (hs.length === 1 && (hs[0].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+        return text(hs[0]).match(SECTION)[0];
+    }
+    return '';
+  };
   let n = 0;
-  for (const el of document.querySelectorAll('input, textarea, select')) {
-    const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+  for (const el of document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"]')) {
+    // A drop-down made of a button and a pop-up list (Workday and others)
+    // ...but never a button that would send its form when clicked.
+    if (el.tagName === 'BUTTON' && el.type === 'submit' && el.form) continue;
+    const type = el.tagName === 'BUTTON' ? 'listbutton' : (el.getAttribute('type') || el.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(type)) continue;
     if (type !== 'file' && !visible(el)) continue;
     if (el.disabled || el.readOnly) continue;
@@ -268,34 +410,77 @@ READ_FIELDS_JS = r"""
     }
     const id = prefix + (n++);
     el.setAttribute('data-jh', id);
-    const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list';
-    const kind = el.tagName === 'SELECT' ? 'select' : el.tagName === 'TEXTAREA' ? 'textarea' :
-                 (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' : combo ? 'combobox' : 'text');
+    const auto = el.getAttribute('data-automation-id') || '';
+    const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' ||
+                  auto === 'searchBox';
+    const date = el.getAttribute('role') === 'spinbutton' || /dateSection/i.test(auto);
+    const kind = type === 'listbutton' ? 'listbutton' : el.tagName === 'SELECT' ? 'select' :
+                 el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' :
+                 combo ? 'combobox' : date ? 'date' : 'text');
     let label = labelOf(el);
     if (kind === 'file') label = (label + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/[_-]+/g, ' ').trim();
-    out.push({id, kind, label, required: el.required || el.getAttribute('aria-required') === 'true',
-              options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : []});
+    out.push({id, kind, label, required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
+              options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
+              current: kind === 'listbutton' ? text(el) : '', section: sectionOf(el),
+              auto: auto.slice(0, 80), role: el.getAttribute('role') || ''});
   }
   return out;
 }
 """
 
 
-def _combobox(frame, box, value: str) -> bool:
-    """A custom drop-down: type the answer, then click an option only if its text really matches.
-    If nothing matches, the box is cleared and left for you."""
-    box.click(timeout=3000)
-    box.fill(value[:60], timeout=3000)
-    frame.wait_for_timeout(600)
-    options = frame.locator('[role="option"]:visible')
-    texts = [t.strip() for t in options.all_inner_texts()][:50]
-    pick = _pick_option(value, texts)
-    if pick is None:
+OPTIONS = '[role="option"]:visible, [data-automation-id="promptOption"]:visible'
+
+
+def _choose(frame, alts: list[str]):
+    """Click the option that matches one of the answers, in order. Returns True if one was clicked."""
+    options = frame.locator(OPTIONS)
+    texts = [t.strip() for t in options.all_inner_texts()][:200]
+    for a in alts:
+        pick = _pick_option(a, texts)
+        if pick is not None:
+            options.nth(texts.index(pick)).click(timeout=3000)
+            return True
+    return False
+
+
+# Blocks any form submit on the page for 2 seconds. Used around the one key press that could
+# send a form (Enter in a search box), so the filler can never submit an application.
+NO_SUBMIT_JS = """() => {
+  const stop = e => { e.preventDefault(); e.stopImmediatePropagation(); };
+  window.addEventListener('submit', stop, true);
+  setTimeout(() => window.removeEventListener('submit', stop, true), 2000);
+}"""
+
+
+def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
+    """A custom drop-down you type into: type the answer, then click an option only if its text
+    really matches. Workday's search boxes show choices only after Enter (enter_ok); Enter is
+    pressed only there, with form submits blocked. If nothing matches, the box is cleared."""
+    for value in alts:
+        box.click(timeout=3000)
+        box.fill(value[:60], timeout=3000)
+        frame.wait_for_timeout(600)
+        if enter_ok and not frame.locator(OPTIONS).count():
+            frame.evaluate(NO_SUBMIT_JS)
+            box.press("Enter")
+            frame.wait_for_timeout(1200)
+        if _choose(frame, [value] + alts):
+            return True
         box.fill("", timeout=2000)
-        box.press("Escape")
-        return False
-    options.nth(texts.index(pick)).click(timeout=3000)
-    return True
+    box.press("Escape")
+    return False
+
+
+def _listbutton(frame, box, alts: list[str]) -> bool:
+    """A drop-down that is a button: open it, click the matching option, or close it again."""
+    frame.evaluate(NO_SUBMIT_JS)
+    box.click(timeout=3000)
+    frame.wait_for_timeout(700)
+    if _choose(frame, alts):
+        return True
+    box.press("Escape")
+    return False
 
 
 def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, list[str]]:
@@ -304,8 +489,12 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
     done, missed = 0, []
     for a in actions:
         try:
-            if a["kind"] == "combobox":
-                if _combobox(frame, frame.locator(f'[data-jh="{a["id"]}"]'), a["value"]):
+            if a["kind"] in ("combobox", "listbutton"):
+                box = frame.locator(f'[data-jh="{a["id"]}"]')
+                alts = a.get("alts") or [a["value"]]
+                ok = (_combobox(frame, box, alts, enter_ok=by_id[a["id"]].get("auto") == "searchBox")
+                      if a["kind"] == "combobox" else _listbutton(frame, box, alts))
+                if ok:
                     done += 1
                 else:
                     missed.append(a["label"])
@@ -326,7 +515,12 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     box.select_option(label=a["value"], timeout=3000)
                 elif a["kind"] == "checkbox":
                     box.check(timeout=3000)
-                elif not box.input_value(timeout=2000).strip():   # never overwrite what's there
+                elif box.input_value(timeout=2000).strip():   # never overwrite what's there
+                    pass
+                elif a["kind"] == "date":                      # date parts want real key presses
+                    box.click(timeout=3000)
+                    box.press_sequentially(a["value"], delay=60, timeout=5000)
+                else:
                     box.fill(a["value"], timeout=3000)
             done += 1
         except Exception:  # one odd box must not stop the rest
@@ -384,7 +578,7 @@ def run(job_id: int) -> str:
             pass
         resume = tailor.resume_for(job_id)
         totals = {"filled": 0, "looks": 0}
-        unanswered, left, attached, not_attached = [], [], [], []
+        unanswered, left, attached, not_attached, seen_boxes = [], [], [], [], []
 
         def look() -> int:
             """Fill the boxes that are new since the last look. Returns how many got filled."""
@@ -398,6 +592,8 @@ def run(job_id: int) -> str:
                         continue
                     if not fields:
                         continue
+                    seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required")}
+                                      | {"page": pg.url.split("?")[0][:200]} for f in fields)
                     actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file)
                     n, missed = apply_actions(frame, fields, actions)
@@ -411,6 +607,13 @@ def run(job_id: int) -> str:
                         if a["from"].startswith("answer #"):
                             answer_bank.mark_used(conn, int(a["from"][8:]))
             totals["filled"] += got
+            if len(seen_boxes) != totals.get("saved", 0):
+                # The form's layout (box names and types, never what's in them), to improve the filler later.
+                totals["saved"] = len(seen_boxes)
+                PAGES_DIR.mkdir(parents=True, exist_ok=True)
+                PAGES_DIR.chmod(0o700)
+                write_private_file(PAGES_DIR / f"job-{int(job_id)}.json",
+                                   json.dumps(seen_boxes[-400:], indent=1).encode())
             return got
 
         def note_it() -> str:

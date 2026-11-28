@@ -36,6 +36,7 @@
     <legend>Your details</legend>
     <div class="grid2">
     {% for f in fields %}
+      {% if f.group and (loop.first or loop.previtem.group != f.group) %}<h3 class="wide">{{ f.group }}</h3>{% endif %}
       {% set err = errors.get(f.key) %}
       <div class="field{% if f.kind == 'long' %} wide{% endif %}{% if err %} has-error{% endif %}">
         <label for="p-{{ f.key }}">{{ f.label }}</label>

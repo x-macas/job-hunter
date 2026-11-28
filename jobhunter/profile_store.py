@@ -1,6 +1,7 @@
 """Your details, filled once on the Profile page and reused in every form."""
 
 import json
+import re
 import time
 from dataclasses import dataclass
 
@@ -9,8 +10,24 @@ from dataclasses import dataclass
 class Field:
     key: str
     label: str
-    kind: str = "text"  # "text", "email", "url" or "long"
+    kind: str = "text"  # "text", "email", "url", "long" or "monthyear"
     help: str = ""
+    group: str = ""     # a heading on the Profile page starts where the group changes
+
+
+JOBS = 3   # past jobs you can list, newest first (forms like Workday ask for them one by one)
+
+
+def _job_fields(n: int) -> list[Field]:
+    g = f"Work experience {n}" + (" (newest)" if n == 1 else "")
+    return [
+        Field(f"job{n}_title", "Job title", group=g),
+        Field(f"job{n}_company", "Company", group=g),
+        Field(f"job{n}_location", "Location", help="For example: Bengaluru, India, or Remote", group=g),
+        Field(f"job{n}_from", "From (MM/YYYY)", "monthyear", group=g),
+        Field(f"job{n}_to", "To (MM/YYYY)", "monthyear", "Leave empty if you still work here.", group=g),
+        Field(f"job{n}_desc", "What you did", "long", "A few plain lines.", group=g),
+    ]
 
 
 FIELDS = [
@@ -37,6 +54,19 @@ FIELDS = [
           "Plain words. Used as a base for emails and form answers."),
     Field("cover_letter", "Your usual cover letter", "long",
           "Used when a job has no cover note of its own. {company} and {role} are swapped for the job's."),
+    Field("address_line1", "Address line 1", help="House number and street", group="Address and phone"),
+    Field("address_line2", "Address line 2", help="Area or landmark (optional)", group="Address and phone"),
+    Field("state", "State", help="For example: Madhya Pradesh", group="Address and phone"),
+    Field("postal_code", "PIN code", group="Address and phone"),
+    Field("phone_type", "Phone type", help="What forms call it. For example: Mobile", group="Address and phone"),
+    Field("phone_code", "Phone country code", help="As forms list it. For example: India (+91)",
+          group="Address and phone"),
+    Field("degree_level", "Degree level", help="Words a degree list might use, comma separated. "
+          "For example: Bachelor of Technology, B.Tech, Bachelor's", group="Education details"),
+    Field("field_of_study", "Field of study", help="For example: Electronics and Communication Engineering",
+          group="Education details"),
+    Field("edu_start_year", "College start year", help="For example: 2022", group="Education details"),
+    *[f for n in range(1, JOBS + 1) for f in _job_fields(n)],
 ]
 
 BY_KEY = {f.key: f for f in FIELDS}
@@ -71,6 +101,12 @@ def parse_form(form) -> tuple[dict, dict]:
         if raw and f.kind == "email" and ("@" not in raw or " " in raw):
             errors[f.key] = "That doesn't look like an email address."
             continue
+        if raw and f.kind == "monthyear":
+            m = re.fullmatch(r"(\d{1,2})\s*/\s*(\d{4})", raw)
+            if not m or not 1 <= int(m.group(1)) <= 12:
+                errors[f.key] = "Write it like 06/2026."
+                continue
+            raw = f"{int(m.group(1)):02d}/{m.group(2)}"
         values[f.key] = raw
     return values, errors
 

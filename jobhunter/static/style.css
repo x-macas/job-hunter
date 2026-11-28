@@ -76,6 +76,7 @@ fieldset.card { min-width: 0; }
 legend { font-size: 17px; font-weight: 600; padding: 0 6px; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px 24px; }
 .field.wide { grid-column: 1 / -1; }
+h3.wide { grid-column: 1 / -1; margin: 1rem 0 0; }
 
 .empty { background: var(--surface); border: 1px dashed var(--line); border-radius: var(--radius); padding: 40px 24px; text-align: center; }
 .empty h2 { margin-bottom: 8px; }
