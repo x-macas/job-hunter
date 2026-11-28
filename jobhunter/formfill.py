@@ -44,6 +44,7 @@ LABEL_MAX = 300
 # (pattern on the box's label, where the value comes from). First match wins.
 PROFILE_RULES = [
     (r"\bfirst\s*name|\bgiven\s*name", "first_name"),
+    (r"\bmiddle\s*name", "middle_name"),
     (r"\blast\s*name|\bsurname|\bfamily\s*name", "last_name"),
     (r"^\s*(full\s*)?name\s*\*?\s*$|\byour\s+name\b|\bfull\s*name|\blegal\s*name", "full_name"),
     (r"e-?mail", "email"),
@@ -104,6 +105,9 @@ def profile_values(prof: dict) -> dict:
     parts = v["full_name"].split()
     v["first_name"] = parts[0] if parts else ""
     v["last_name"] = " ".join(parts[1:]) if len(parts) > 1 else ""
+    # Used only when the form also has a middle name box: "A B C" -> middle "B", last "C".
+    v["middle_name"] = " ".join(parts[1:-1]) if len(parts) > 2 else ""
+    v["last_only"] = parts[-1] if len(parts) > 1 else ""
     return v
 
 
@@ -133,6 +137,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     """fields: [{id, label, kind, options, required}] read from the page.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
+    if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
+        pv["last_name"] = pv["last_only"]      # the middle name goes in its own box
     actions, unanswered, left = [], [], []
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]

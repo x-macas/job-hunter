@@ -356,3 +356,16 @@ def test_answer_from_apply_page(logged_in, app):
 def test_setup_card(logged_in):
     html = logged_in.get("/").get_data(as_text=True)
     assert "Getting set up" in html and "Connect Gmail" in html and "Answer the common form questions" in html
+
+
+def test_middle_name_box_gets_the_middle_name():
+    prof = {"full_name": "Ravi Kumar Verma"}
+    three = [{"id": "a", "label": "First Name*", "kind": "text"}, {"id": "b", "label": "Middle Name", "kind": "text"},
+             {"id": "c", "label": "Last Name*", "kind": "text"}]
+    actions, _, _ = formfill.plan(three, prof, [], "", "Acme", "SDE", 0.6, False)
+    assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "b": "Kumar", "c": "Verma"}
+    two = [three[0], three[2]]                         # no middle name box: it stays with the last name
+    actions, _, _ = formfill.plan(two, prof, [], "", "Acme", "SDE", 0.6, False)
+    assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "c": "Kumar Verma"}
+    actions, _, _ = formfill.plan(three, {"full_name": "Ravi Verma"}, [], "", "Acme", "SDE", 0.6, False)
+    assert {a["id"]: a["value"] for a in actions} == {"a": "Ravi", "c": "Verma"}   # no middle name to give
