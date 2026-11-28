@@ -18,7 +18,8 @@ Safety (security rule 7):
 How a box is filled, in order:
 1. Your Profile (name, email, phone, links, college, CTC, notice period...).
 2. Your saved Answers, when the question is close enough (Settings).
-3. The cover note, for a "cover letter" box.
+3. The cover note, for a "cover letter" box. If the form wants a cover letter
+   file, the note is made into a PDF (coverfile.py) and attached.
 Anything else is left empty and listed on the Apply page, so you can save an
 answer for next time.
 """
@@ -51,6 +52,7 @@ PROFILE_RULES = [
     (r"phone|mobile|contact\s*number|whatsapp", "phone"),
     (r"linked\s*in", "linkedin_url"),
     (r"git\s*hub", "github_url"),
+    (r"social\s*network|web\s*links|links?\s+to\s+(see\s+)?(some\s+of\s+)?your\s+work", "github_url"),
     (r"portfolio|personal\s*(web)?site|^\s*website", "portfolio_url"),
     (r"expected\s*(ctc|salary|compensation|pay)|salary\s*expectation|desired\s*(salary|pay)", "expected_ctc"),
     (r"current\s*(ctc|salary|compensation|pay)", "current_ctc"),
@@ -133,7 +135,8 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
 
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
-         min_score: float, have_resume: bool, resume_path=None) -> tuple[list[dict], list[str], list[str]]:
+         min_score: float, have_resume: bool, resume_path=None,
+         cover_file=None) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
@@ -149,6 +152,9 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if RESUME.search(label) and have_resume:
                 actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
                                 "from": "resume", "label": label})
+            elif COVER.search(label) and cover_file:
+                actions.append({"id": f["id"], "kind": "file", "value": str(cover_file),
+                                "from": "cover letter file", "label": label})
             elif f.get("required"):
                 unanswered.append(label)
             continue
@@ -345,6 +351,13 @@ def run(job_id: int) -> str:
     prof = profile_store.get_all(conn)
     saved = answer_bank.all_answers(conn)
     note = cover.get(conn, job_id) or cover.usual(conn, job)
+    cover_file, cover_problem = None, ""
+    if note:
+        from . import coverfile
+        try:
+            cover_file = coverfile.make(job_id, note, prof.get("full_name") or "")
+        except tailor.TailorError as e:
+            cover_problem = f" Cover letter file not made: {e}"
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.chmod(0o700)
     with sync_playwright() as pw:
@@ -373,7 +386,7 @@ def run(job_id: int) -> str:
                     if not fields:
                         continue
                     actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
-                                           s["answer_match_min"] / 100, resume.exists(), resume)
+                                           s["answer_match_min"] / 100, resume.exists(), resume, cover_file)
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
                     unanswered.extend(un + missed)
@@ -388,6 +401,7 @@ def run(job_id: int) -> str:
             filled, ticks = totals["filled"], list(dict.fromkeys(left))
             msg = (f"Filled {filled} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
                    + (f" Tick these yourself: {'; '.join(ticks[:5])}." if ticks else "")
+                   + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "
                       "as soon as they show up." if filled < 3 else ""))
             cover.put(conn, job_id, "\n".join(dict.fromkeys(unanswered)), "unanswered")

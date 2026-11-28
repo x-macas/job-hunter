@@ -97,7 +97,7 @@ def check_build(tex: str) -> str | None:
     if compiler() is None:
         return None
     try:
-        _build(tex)
+        build_pdf(tex)
     except TailorError as e:
         return str(e)
     return None
@@ -162,13 +162,13 @@ def pdf_path(job_id: int):
 
 
 def compile_pdf(tex: str, job_id: int) -> None:
-    pdf = _build(tex)
+    pdf = build_pdf(tex)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(OUT_DIR, 0o700)
     write_private_file(pdf_path(job_id), pdf)
 
 
-def _build(tex: str) -> bytes:
+def build_pdf(tex: str) -> bytes:
     """Build the PDF in a throwaway folder, shell escape off. Returns the PDF bytes."""
     cmd = compiler()
     if cmd is None:
