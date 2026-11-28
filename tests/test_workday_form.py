@@ -203,3 +203,82 @@ def test_choice_matching():
     assert pick("I found it on the Acme careers page.", ["Other", "LinkedIn"]) is None
     assert formfill._short_name("National Institute of Technology, Raipur") == "NIT Raipur"
     assert formfill._skill_terms("React.js") == ["React.js", "React"]
+
+
+# Like Cisco's real form this time: no blocks until you press Add, skill results are checkbox rows,
+# the upload box empties itself after taking the file, and a Yes/No question mentions "email address".
+EMPTY_SECTIONS = """<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+<fieldset><legend>Have you ever been issued a Acme Employee ID or Acme email address? This includes interns.*</legend>
+ <label><input type="radio" name="emp" value="Yes"> Yes</label><label><input type="radio" name="emp" value="No"> No</label></fieldset>
+<div><h3>Work Experience</h3><div id="jobs"></div><button type="button" data-automation-id="add-button">Add</button></div>
+<div><h3>Education</h3><div id="edus"></div><button type="button" aria-label="Add Education">Add</button></div>
+<div><h3>Websites</h3><div id="webs"></div><button type="button">Add</button></div>
+<div><label for="sk">Type to Add Skills</label><input id="sk" data-uxi-widget-type="selectinput"><ul id="skills"></ul></div>
+<div data-automation-id="attachments-FileUpload"><h3>Resume/CV</h3>
+ <input type="file" data-automation-id="file-upload-input-ref" id="cvfile"><span>Upload a file (5MB max)</span>
+ <div id="uploaded"></div></div>
+<button type="submit">Submit</button>
+</form>
+<script>
+let nj = 0, ne = 0;
+const block = (kind, n) => kind === 'job'
+  ? `<div role="group" aria-labelledby="w${n}"><h4 id="w${n}">Work Experience ${n}</h4>
+     <label for="jt${n}">Job Title*</label><input id="jt${n}"><label for="jc${n}">Company*</label><input id="jc${n}"></div>`
+  : `<div role="group" aria-labelledby="e${n}"><h4 id="e${n}">Education ${n}</h4>
+     <label for="gpa${n}">Overall Result (GPA)</label><input id="gpa${n}"></div>`;
+document.querySelector('[data-automation-id=add-button]').onclick = () => { nj++; document.getElementById('jobs').insertAdjacentHTML('beforeend', block('job', nj)); };
+document.querySelector('[aria-label="Add Education"]').onclick = () => { ne++; document.getElementById('edus').insertAdjacentHTML('beforeend', block('edu', ne)); };
+document.querySelectorAll('#webs + button').forEach(b => b.onclick = () => { document.title = 'WEBSITE ADDED'; });
+const sk = document.getElementById('sk');
+sk.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  document.querySelectorAll('.results').forEach(x => x.remove());
+  const res = document.createElement('div'); res.className = 'results';
+  ['C++', 'Java', 'JavaScript', 'Python'].filter(o => o.toLowerCase().includes(sk.value.toLowerCase())).forEach(o => {
+    res.insertAdjacentHTML('beforeend', `<div><div><input type="checkbox" data-automation-id="checkboxPanel"></div><div>${o}</div></div>`);
+  });
+  res.addEventListener('click', ev => { const row = ev.target.closest('.results > div');
+    if (row) { document.getElementById('skills').insertAdjacentHTML('beforeend', `<li>${row.innerText.trim()}</li>`); } });
+  setTimeout(() => sk.parentElement.appendChild(res), 700);      // results come back a bit later
+});
+document.getElementById('cvfile').addEventListener('change', e => {
+  document.getElementById('uploaded').textContent = e.target.files[0].name + ' uploaded';
+  e.target.value = '';                                          // Workday empties the box
+});
+</script></body></html>"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_presses_add_and_reads_checkbox_results(tmp_path):
+    from playwright.sync_api import sync_playwright
+    from jobhunter import answers
+    page_file = tmp_path / "empty.html"
+    page_file.write_text(EMPTY_SECTIONS)
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 test")
+    prof = PROFILE | {"job3_title": "Intern", "job3_company": "Gamma", "job3_from": "01/2025", "job3_to": "02/2025",
+                      "form_skills": "C++, Java, Go"}
+    saved = [{"id": 1, "question": "Have you ever been issued a {company} Employee ID or {company} email address?",
+              "answer": "No"}]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        want, clicks = {"job": 3, "edu": 1}, {}
+        for _ in range(5):                               # a few looks, like the open window does
+            formfill.add_blocks(page, want, clicks)
+        assert clicks == {"job": 3, "edu": 1} and page.locator("#jobs h4").count() == 3
+        assert page.locator("#edus h4").count() == 1 and page.title() == ""   # Websites' Add never pressed
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        actions, unanswered, _ = formfill.plan(fields, prof, saved, "", "Acme", "SDE", 0.6, True, resume)
+        filled, missed = formfill.apply_actions(page, fields, actions)
+        assert page.is_checked("input[name=emp][value=No]")               # not mistaken for the Email box
+        assert [page.input_value(f"#jt{n}") for n in (1, 2, 3)] == ["Data Trainer", "Software Engineer", "Intern"]
+        assert page.input_value("#jc3") == "Gamma" and page.input_value("#gpa1") == "7.1"
+        assert page.inner_text("#skills").split("\n") == ["C++", "Java"]
+        assert missed == ["Type to Add Skills (not in their list: Go)"]   # the upload counted as done
+        assert "Ravi_Kumar_Verma_Resume.pdf uploaded" in page.inner_text("#uploaded")
+        assert page.title() == ""
+        browser.close()

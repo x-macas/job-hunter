@@ -304,7 +304,10 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 value, source, key = got[0], f"{sec.group(1).lower()} {sec.group(3)}", got[1]
                 if key == "degree" and value:
                     alts = _degree_alts(pv)
-        if value is None and got is None:
+        # A long question ("Have you ever been issued a ... email address?") is not the Email box:
+        # it goes to your saved answers, not to the Profile rules.
+        long_q = "?" in label and len(label.split()) >= 8
+        if value is None and got is None and not long_q:
             for pattern, k in PROFILE_RULES:
                 if re.search(pattern, label, re.I):
                     if k == "none":
@@ -504,19 +507,63 @@ READ_FIELDS_JS = r"""
 """
 
 
-OPTIONS = '[role="option"]:visible, [data-automation-id="promptOption"]:visible'
+# The choices showing on the page right now: list options, Workday prompt results, and result
+# rows that are checkboxes (Workday's skills list). Each gets a data-jh-opt mark so we can click it.
+PICK_JS = r"""
+(prefix) => {
+  const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
+                        getComputedStyle(el).visibility !== 'hidden';
+  const seen = new Set(), out = [];
+  const add = (el, t) => {
+    if (!el || seen.has(el) || !visible(el)) return;
+    t = (t || text(el)).trim();
+    if (!t || t.length > 150) return;
+    seen.add(el);
+    const id = prefix + out.length;
+    el.setAttribute('data-jh-opt', id);
+    out.push({id, text: t});
+  };
+  document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]')
+    .forEach(el => add(el, el.getAttribute('data-automation-label') || ''));
+  document.querySelectorAll('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
+    const row = cb.closest('[role="option"], li, [data-automation-label]') || (cb.parentElement && cb.parentElement.parentElement);
+    if (row && [...seen].some(x => x.contains(cb))) return;     // its row is already a choice
+    add(row && visible(row) ? row : cb, row ? (row.getAttribute('data-automation-label') || text(row)) : '');
+  });
+  return out;
+}"""
+_pick_round = [0]
 
 
-def _choose(frame, alts: list[str]):
-    """Click the option that matches one of the answers, in order. Returns True if one was clicked."""
-    options = frame.locator(OPTIONS)
-    texts = [t.strip() for t in options.all_inner_texts()][:200]
-    for a in alts:
-        pick = _pick_option(a, texts)
-        if pick is not None:
-            options.nth(texts.index(pick)).click(timeout=3000)
-            return True
-    return False
+def _choices(frame) -> list[dict]:
+    _pick_round[0] += 1
+    try:
+        return frame.evaluate(PICK_JS, f"o{_pick_round[0]}x")
+    except Exception:
+        return []
+
+
+def _choose(frame, alts: list[str], wait_ms: int = 0) -> bool:
+    """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
+    choices to show up (search results can be slow). Returns True if one was clicked."""
+    waited = 0
+    while True:
+        cands = _choices(frame)
+        texts = [c["text"] for c in cands]
+        for a in alts:
+            pick = _pick_option(a, texts)
+            if pick is not None:
+                frame.locator(f'[data-jh-opt="{cands[texts.index(pick)]["id"]}"]').first.click(timeout=3000)
+                return True
+        if waited >= wait_ms:
+            return False
+        frame.wait_for_timeout(500)
+        waited += 500
+
+
+def _count_choices(frame) -> int:
+    return len(_choices(frame))
 
 
 # Blocks any form submit on the page for 2 seconds. Used around the one key press that could
@@ -536,11 +583,10 @@ def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
         box.click(timeout=3000)
         box.fill(value[:60], timeout=3000)
         frame.wait_for_timeout(600)
-        if enter_ok and not frame.locator(OPTIONS).count():
+        if enter_ok:                                  # Workday searches only after Enter
             frame.evaluate(NO_SUBMIT_JS)
             box.press("Enter")
-            frame.wait_for_timeout(1200)
-        if _choose(frame, [value] + alts):
+        if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0):
             return True
         box.fill("", timeout=2000)
     box.press("Escape")
@@ -564,11 +610,10 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool) -> tuple[list[str
             for term in _skill_terms(skill):
                 box.fill(term[:60], timeout=3000)
                 frame.wait_for_timeout(500)
-                if enter_ok and not frame.locator(OPTIONS).count():
+                if enter_ok:
                     frame.evaluate(NO_SUBMIT_JS)
                     box.press("Enter")
-                    frame.wait_for_timeout(1200)
-                if _choose(frame, [skill, term]):
+                if _choose(frame, [skill, term], wait_ms=3000 if enter_ok else 0):
                     ok = True
                     break
             (added if ok else not_found).append(skill)
@@ -582,12 +627,75 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool) -> tuple[list[str
     return added, not_found
 
 
+# Workday shows no Work Experience / Education blocks until you press "Add" under each heading.
+# This finds those Add buttons (never anything else) and counts the blocks already there.
+ADD_JS = r"""
+() => {
+  const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
+  const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const HEAD = 'h1, h2, h3, h4, h5, h6, [role=heading], legend';
+  const kindOf = t => /work\s*experience|employment/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' : '';
+  const out = [];
+  for (const b of document.querySelectorAll('button')) {
+    const t = text(b), al = b.getAttribute('aria-label') || '';
+    if (!visible(b) || b.disabled || !(/^add(\s+another)?$/i.test(t) || /^add\b/i.test(al))) continue;
+    if (b.type === 'submit' && b.form) continue;
+    let kind = kindOf(al);
+    for (let p = b.parentElement, i = 0; !kind && p && i < 6; i++, p = p.parentElement) {
+      const before = [...p.querySelectorAll(HEAD)].filter(h => h.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (before.length) { kind = kindOf(text(before[before.length - 1])); break; }
+    }
+    if (!kind) continue;
+    b.setAttribute('data-jh-add', kind);
+    out.push({kind, label: (t + ' ' + al).trim().slice(0, 80)});
+  }
+  const heads = [...document.querySelectorAll(HEAD)].map(text);
+  return {buttons: out, job: heads.filter(h => /work\s*experience\s*\d+/i.test(h)).length,
+          edu: heads.filter(h => /education\s*\d+/i.test(h)).length};
+}"""
+
+
+def add_blocks(frame, want: dict, clicks: dict) -> list[str]:
+    """Press Workday's Add button under Work Experience / Education until there's a block for each
+    job (and the college) in your Profile. One press per kind per look; never more than 'want' presses."""
+    try:
+        info = frame.evaluate(ADD_JS)
+    except Exception:
+        return []
+    pressed = []
+    for kind in ("job", "edu"):
+        have_button = any(b["kind"] == kind for b in info["buttons"])
+        if have_button and info[kind] < want.get(kind, 0) and clicks.get(kind, 0) < want.get(kind, 0):
+            try:
+                frame.evaluate(NO_SUBMIT_JS)
+                frame.locator(f'[data-jh-add="{kind}"]').first.click(timeout=3000)
+                clicks[kind] = clicks.get(kind, 0) + 1
+                pressed.append(kind)
+                frame.wait_for_timeout(1200)
+            except Exception:
+                pass
+    return pressed
+
+
+def _upload_took(frame, box, name: str) -> bool:
+    """The file is in the box, or the page now shows its name (Workday takes the file and empties the box)."""
+    for _ in range(8):
+        frame.wait_for_timeout(400)
+        try:
+            if box.evaluate("e => e.files.length"):
+                return True
+        except Exception:
+            pass   # the box was swapped out after the upload
+        if frame.evaluate("n => document.body.innerText.includes(n)", name):
+            return True
+    return False
+
+
 def _listbutton(frame, box, alts: list[str]) -> bool:
     """A drop-down that is a button: open it, click the matching option, or close it again."""
     frame.evaluate(NO_SUBMIT_JS)
     box.click(timeout=3000)
-    frame.wait_for_timeout(700)
-    if _choose(frame, alts):
+    if _choose(frame, alts, wait_ms=1500):
         return True
     box.press("Escape")
     return False
@@ -625,8 +733,7 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     path = Path(a["value"])
                     box.set_input_files({"name": a.get("file_name") or path.name, "mimeType": "application/pdf",
                                          "buffer": path.read_bytes()}, timeout=5000)
-                    frame.wait_for_timeout(300)
-                    if not box.evaluate("e => e.files.length"):     # check it really went in
+                    if not _upload_took(frame, box, a.get("file_name") or path.name):   # check it really went in
                         raise RuntimeError("file not attached")
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
@@ -698,6 +805,10 @@ def run(job_id: int) -> str:
         resume = tailor.resume_for(job_id)
         totals = {"filled": 0, "looks": 0}
         unanswered, left, attached, not_attached, seen_boxes = [], [], [], [], []
+        # How many Work Experience / Education blocks to add on Workday-style forms
+        want_blocks = {"job": sum(1 for n in range(1, 4) if (prof.get(f"job{n}_title") or "").strip()),
+                       "edu": 1 if (prof.get("college") or "").strip() else 0}
+        block_clicks = {}
 
         def look() -> int:
             """Fill the boxes that are new since the last look. Returns how many got filled."""
@@ -705,6 +816,9 @@ def run(job_id: int) -> str:
             got = 0
             for pg in [p for p in ctx.pages if not p.is_closed()]:
                 for frame in pg.frames:   # some forms sit inside a frame (Greenhouse on a company site)
+                    for kind in add_blocks(frame, want_blocks, block_clicks):
+                        seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})",
+                                           "page": pg.url.split("?")[0][:200]})
                     try:
                         fields = frame.evaluate(READ_FIELDS_JS, f"jh{totals['looks']}x")
                     except Exception:
