@@ -13,16 +13,18 @@ PROFILE = {
     "phone_type": "Mobile", "phone_code": "India (+91)", "college": "National Institute of Technology, Raipur",
     "degree": "B.Tech, Electronics and Communication Engineering", "degree_level": "Bachelor of Technology, B.Tech",
     "field_of_study": "Electronics and Communication Engineering", "edu_start_year": "2022", "grad_year": "2026",
-    "cgpa": "7.1",
+    "cgpa": "7.1", "form_skills": "C++, Java, React.js, Node.js, SQL, OOP",
     "job1_title": "Data Trainer", "job1_company": "Acme AI", "job1_location": "Remote", "job1_from": "05/2026",
     "job1_to": "", "job1_desc": "Made coding problems.",
     "job2_title": "Software Engineer", "job2_company": "Beta Labs", "job2_location": "", "job2_from": "06/2025",
     "job2_to": "10/2025", "job2_desc": "Built Python tools.",
 }
 
-DATES = """<div><label>{0}</label><div class="dateWrap">
- <input role="spinbutton" aria-label="Month" id="{1}m" data-automation-id="dateSectionMonth-input">
- <input role="spinbutton" aria-label="Year" id="{1}y" data-automation-id="dateSectionYear-input"></div></div>"""
+# Like Workday, a cover sits on top of each date box, so a click never reaches the box.
+COVERED = """<span style="position:relative;display:inline-block"><input role="spinbutton" aria-label="{0}" id="{1}"
+ data-automation-id="dateSection{0}-input"><span style="position:absolute;inset:0"></span></span>"""
+DATES = ("""<div><label>{0}</label><div class="dateWrap">""" + COVERED.format("Month", "{1}m")
+         + COVERED.format("Year", "{1}y") + "</div></div>")
 YEAR = """<div><label>{0}</label><div class="dateWrap">
  <input role="spinbutton" aria-label="Year" id="{1}" data-automation-id="dateSectionYear-input"></div></div>"""
 
@@ -39,6 +41,7 @@ def job_block(n):
 
 
 WORKDAY_LIKE = f"""<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+<button type="button" id="languageSelectorButton" data-automation-id="utilityMenuButton" aria-haspopup="listbox">English</button>
 <h3>My Information</h3>
 <div><label for="a1">Address Line 1*</label><input id="a1"></div>
 <div><label for="city">City*</label><input id="city"></div>
@@ -61,11 +64,14 @@ WORKDAY_LIKE = f"""<!doctype html><html><body><form onsubmit="document.title='SU
  {YEAR.format("To (Actual or Expected)", "ey2")}
 </div>
 <div><label for="web">LinkedIn Profile</label><input id="web"></div>
+<div><label for="sk">Type to Add Skills</label><input id="sk" data-uxi-widget-type="selectinput"><ul id="skills"></ul></div>
+<div data-automation-id="resumeSection"><h3>Resume/CV</h3>
+ <div><input type="file" data-automation-id="file-upload-input-ref" id="cvfile"><span>Upload a file (5MB max)</span></div></div>
 <button type="submit">Submit</button>
 </form>
 <script>
 const LISTS = {{st: ['Maharashtra', 'Madhya Pradesh', 'Manipur'], pdt: ['Home', 'Mobile', 'Work'],
-               deg: ["Bachelor's Degree", "Bachelor of Technology", "Master's Degree"]}};
+               deg: ["Bachelor's Degree", "B.E./B.Tech", "Master's Degree"], languageSelectorButton: ['Deutsch']}};
 document.querySelectorAll('button[aria-haspopup=listbox]').forEach(b => b.addEventListener('click', () => {{
   const ul = document.createElement('ul'); ul.setAttribute('role', 'listbox');
   LISTS[b.id].forEach(o => {{ const li = document.createElement('li'); li.setAttribute('role', 'option'); li.textContent = o;
@@ -73,13 +79,19 @@ document.querySelectorAll('button[aria-haspopup=listbox]').forEach(b => b.addEve
   document.body.appendChild(ul);
 }}));
 const PROMPTS = {{cpc: ['India (+91)', 'Indonesia (+62)'], sch: ['National Institute of Technology Raipur', 'NIT Rourkela'],
-                 fos: ['Electronics and Communication Engineering', 'Computer Science']}};
-document.querySelectorAll('[data-automation-id=searchBox]').forEach(i => i.addEventListener('keydown', e => {{
+                 fos: ['Electronics and Communication Engineering', 'Computer Science'],
+                 sk: ['C', 'C++', 'C#', 'Java', 'JavaScript', 'Python', 'React', 'Node.js', 'SQL', 'Git']}};
+document.querySelectorAll('[data-automation-id=searchBox], [data-uxi-widget-type=selectinput]').forEach(i => i.addEventListener('keydown', e => {{
   if (e.key !== 'Enter') return;
-  const box = document.createElement('div');
-  PROMPTS[i.id].filter(o => o.toLowerCase().startsWith(i.value.toLowerCase().slice(0, 3))).forEach(o => {{
+  document.querySelectorAll('.prompt').forEach(x => x.remove());
+  const box = document.createElement('div'); box.className = 'prompt';
+  const q = i.value.toLowerCase();
+  PROMPTS[i.id].filter(o => i.id === 'sk' ? o.toLowerCase().includes(q) : o.toLowerCase().startsWith(q.slice(0, 3))).forEach(o => {{
     const d = document.createElement('div'); d.setAttribute('data-automation-id', 'promptOption'); d.textContent = o;
-    d.addEventListener('click', () => {{ i.dataset.picked = o; box.remove(); }}); box.appendChild(d); }});
+    d.addEventListener('click', () => {{
+      if (i.id === 'sk') {{ const li = document.createElement('li'); li.textContent = o; document.getElementById('skills').appendChild(li); }}
+      else i.dataset.picked = o;
+      box.remove(); }}); box.appendChild(d); }});
   document.body.appendChild(box);
 }}));
 </script></body></html>"""
@@ -92,20 +104,27 @@ def test_workday_like_form(tmp_path):
     from playwright.sync_api import sync_playwright
     page_file = tmp_path / "workday.html"
     page_file.write_text(WORKDAY_LIKE)
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 test")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(page_file.as_uri())
         fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        assert not any("language" in f["label"].lower() for f in fields)   # the site's own menu: never touched
         by_label = {}
         for f in fields:
             by_label.setdefault(f["label"], f)   # first one with that label
         assert by_label["From* Month"]["section"] == "Work Experience 1"
         assert by_label["State*"]["kind"] == "listbutton" and by_label["From* Month"]["kind"] == "date"
         assert by_label["LinkedIn Profile"]["section"] == ""         # below the blocks, not part of one
-        actions, unanswered, _ = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, False)
+        actions, unanswered, _ = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, True, resume)
         filled, missed = formfill.apply_actions(page, fields, actions)
-        assert missed == [] and unanswered == []       # job 2 has no location: left empty, not required
+        assert unanswered == []                        # job 2 has no location: left empty, not required
+        assert missed == ["Type to Add Skills (not in their list: OOP)"]
+        assert page.inner_text("#skills").split("\n") == ["C++", "Java", "React", "Node.js", "SQL"]
+        assert page.eval_on_selector("#cvfile", "e => e.files.length") == 1   # "Upload a file" under Resume/CV
+        assert page.inner_text("#languageSelectorButton") == "English"
         val = lambda sel: page.input_value(sel)
         assert val("#a1") == "12 Lake Road" and val("#city") == "Bhopal" and val("#pc") == "462001"
         assert page.inner_text("#st") == "Madhya Pradesh" and page.inner_text("#pdt") == "Mobile"
@@ -120,7 +139,7 @@ def test_workday_like_form(tmp_path):
         assert val("#f2m") == "06" and val("#to2m") == "10" and val("#to2y") == "2025" and val("#l2") == ""
         # education
         assert page.eval_on_selector("#sch", "e => e.dataset.picked") == "National Institute of Technology Raipur"
-        assert page.inner_text("#deg") == "Bachelor of Technology"
+        assert page.inner_text("#deg") == "B.E./B.Tech"
         assert page.eval_on_selector("#fos", "e => e.dataset.picked") == "Electronics and Communication Engineering"
         assert val("#gpa") == "7.1" and val("#ey1") == "2022" and val("#ey2") == "2026"
         assert page.title() != "SUBMITTED"
@@ -163,3 +182,24 @@ def test_never_submits_through_dropdowns_or_enter(tmp_path):
         page.wait_for_timeout(300)
         assert page.title() != "SUBMITTED"
         browser.close()
+
+
+def test_saved_answer_matches_with_the_company_name_in_the_form():
+    from jobhunter import answers
+    rows = [{"id": 1, "question": "Have you ever been issued a {company} Employee ID or {company} email address?",
+             "answer": "No"}]
+    q = ("Have you ever been issued a Cisco Employee ID or Cisco email address? This includes individuals who "
+         "were Interns, Co-Ops, Temporary, and Contractors at Cisco.*")
+    assert answers.best(q, rows, 0.6, "Cisco")[0] is not None
+    assert answers.best(q, rows, 0.6)[0] is None         # without the company name it's a weaker match
+
+
+def test_choice_matching():
+    pick = formfill._pick_option
+    assert pick("Bachelor's", ["Master's Degree", "Bachelor's Degree", "Bachelor's Degree (Honours)"]) == "Bachelor's Degree"
+    assert pick("B.Tech", ["B.Sc", "B.E./B.Tech", "M.Tech"]) == "B.E./B.Tech"
+    assert pick("C++", ["C", "C#", "C++"]) == "C++" and pick("C", ["C++", "C#", "C"]) == "C"
+    assert pick("India (+91)", ["Indonesia (+62)", "India (+91)"]) == "India (+91)"
+    assert pick("I found it on the Acme careers page.", ["Other", "LinkedIn"]) is None
+    assert formfill._short_name("National Institute of Technology, Raipur") == "NIT Raipur"
+    assert formfill._skill_terms("React.js") == ["React.js", "React"]

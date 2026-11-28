@@ -66,6 +66,8 @@ FIELDS = [
     Field("field_of_study", "Field of study", help="For example: Electronics and Communication Engineering",
           group="Education details"),
     Field("edu_start_year", "College start year", help="For example: 2022", group="Education details"),
+    Field("form_skills", "Skills for forms", "long", "Comma separated, as you'd list them on a form. "
+          "Boxes like Workday's 'Type to Add Skills' get them one by one.", group="Skills"),
     *[f for n in range(1, JOBS + 1) for f in _job_fields(n)],
 ]
 

@@ -74,6 +74,7 @@ PROFILE_RULES = [
     (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
     (r"degree|qualification", "degree"),
     (r"current\s*(company|employer|organi[sz]ation)", "current_company"),
+    (r"\bskills?\b", "form_skills"),
     (r"country(?!.*(citizen|passport|nationality))", "country"),
     (r"^\s*state\b|state\s*/\s*province|province|^\s*region\b", "state"),
     (r"current\s*(city|location)|^\s*(city|town|location)\b\s*\*?\s*$|where\s+do\s+you\s+live|^\s*location\b", "city"),
@@ -105,6 +106,9 @@ NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature", re.I
 CONSENT = re.compile(r"\bi\s+(agree|accept|consent|confirm|acknowledge|certify)|privacy\s*policy|terms|consent", re.I)
 RESUME = re.compile(r"resume|\bcv\b|curriculum", re.I)
 COVER = re.compile(r"cover\s*letter|cover\s*note|motivation", re.I)
+# Upload boxes for something other than the resume: never guess the resume into these.
+OTHER_FILE = re.compile(r"transcript|certificate|mark\s*sheet|photo|picture|passport|aadhaar|pan\b|id\s*proof|"
+                        r"portfolio|sample|writing|payslip|pay\s*slip|offer\s*letter|relieving|other", re.I)
 
 
 def status() -> dict:
@@ -139,7 +143,7 @@ def profile_values(prof: dict) -> dict:
          ("full_name", "email", "phone", "linkedin_url", "github_url", "portfolio_url", "expected_ctc",
           "current_ctc", "notice_period", "relocate", "grad_year", "cgpa", "college", "degree", "city",
           "current_company", "country", "address_line1", "address_line2", "state", "postal_code",
-          "phone_type", "phone_code", "degree_level", "field_of_study", "edu_start_year")}
+          "phone_type", "phone_code", "degree_level", "field_of_study", "edu_start_year", "form_skills")}
     v["none"] = ""
     parts = v["full_name"].split()
     # Two boxes: "A B C" -> first "A B", last "C". With a middle name box: "A" / "B" / "C".
@@ -156,6 +160,17 @@ def upload_name(full_name: str, what: str) -> str:
     return f"{base}_{what}.pdf" if base else f"{what}.pdf"
 
 
+def _norm(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9+#]+", " ", text.lower().replace("'", "")).split())   # keeps C++ and C#
+
+
+def _short_name(name: str) -> str:
+    """'National Institute of Technology, Raipur' -> 'NIT Raipur' (how some school lists spell it)."""
+    head, _, rest = name.partition(",")
+    words = [w for w in head.split() if w[:1].isupper() and w.lower() not in ("of", "and", "the", "for")]
+    return f"{''.join(w[0] for w in words)} {rest.strip()}".strip() if len(words) >= 2 and rest.strip() else ""
+
+
 def _pick_option(answer: str, options: list[str]) -> str | None:
     """The option that matches an answer: 'Yes, anywhere' picks 'Yes'."""
     a = answer.strip().lower()
@@ -169,6 +184,15 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
         for o in options:
             if re.match(rf"{first.group(1)}\b", o.strip().lower()):
                 return o
+    # "Bachelor's" picks "Bachelor's Degree"; "B.Tech" picks "B.E./B.Tech" (the shortest such option)
+    na = _norm(answer)
+    hits = [o for o in options if na and f" {na} " in f" {_norm(o)} "]
+    if hits:
+        return min(hits, key=len)
+    if len(na.split()) <= 4:   # a short answer that holds a whole option: "India (+91)" picks "India"
+        hits = [o for o in options if len(_norm(o)) >= 4 and f" {_norm(o)} " in f" {na} "]
+        if hits:
+            return max(hits, key=len)
     best, score = None, 0.0
     for o in options:
         sc = answer_bank.similarity(answer, o)
@@ -235,13 +259,19 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
         pv["first_name"] = pv["first_only"]    # the middle name goes in its own box
     actions, unanswered, left = [], [], []
+    # An upload box that doesn't say what it's for gets the resume, when it's the only such box
+    # and nothing else on the page is clearly the resume box.
+    plain_uploads = [f for f in fields if f.get("kind") == "file" and not RESUME.search(f.get("label") or "")
+                     and not COVER.search(f.get("label") or "") and not OTHER_FILE.search(f.get("label") or "")]
+    resume_box_known = any(f.get("kind") == "file" and RESUME.search(f.get("label") or "") for f in fields)
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]
         kind = f.get("kind", "text")
         if not label or NEVER.search(label):
             continue
         if kind == "file":
-            if RESUME.search(label) and have_resume:
+            plain = len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known
+            if (RESUME.search(label) or plain) and have_resume:
                 actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
                                 "from": "resume", "label": label,
                                 "file_name": upload_name(prof.get("full_name", ""), "Resume")})
@@ -257,7 +287,11 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if kind == "listbutton" and not PLACEHOLDER.match(f.get("current") or ""):
             continue                                  # a choice is already made: leave it
-        value, source, alts, rule = None, None, None, None
+        if f.get("prompt") and (f.get("current") or "").strip():
+            continue                                  # a Workday prompt that already has a pick
+        if kind == "listbutton" and " " not in label and re.search(r"[a-z][A-Z]", label):
+            continue                                  # a code name, not a question (a site menu)
+        value, source, alts, rule, key = None, None, None, None, None
         if kind == "textarea" and COVER.search(label):
             value, source = (cover_note or None), "cover note"
         sec = SECTION.search(f.get("section") or "")
@@ -271,20 +305,20 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 if key == "degree" and value:
                     alts = _degree_alts(pv)
         if value is None and got is None:
-            for pattern, key in PROFILE_RULES:
+            for pattern, k in PROFILE_RULES:
                 if re.search(pattern, label, re.I):
-                    if key == "none":
+                    if k == "none":
                         value = SKIP
                         break
-                    rule = pattern
-                    value, source = (pv.get(key) or None), "profile"
-                    if key == "degree":
+                    rule, key = pattern, k
+                    value, source = (pv.get(k) or None), "profile"
+                    if k == "degree":
                         alts = _degree_alts(pv)
                     break
             if value is SKIP:
                 continue
         if value is None and got is None:
-            row, _score = answer_bank.best(label, saved, min_score)
+            row, _score = answer_bank.best(label, saved, min_score, company)
             # A box we know (like "Address line 1") only takes a saved answer to the same kind of question.
             if row is not None and (rule is None or re.search(rule, row["question"], re.I)):
                 value, source = answer_bank.fill(row["answer"], company, role), f"answer #{row['id']}"
@@ -292,9 +326,17 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if f.get("required") or kind in ("textarea", "select", "radio", "listbutton"):
                 unanswered.append(label)
             continue
+        if key == "college":
+            alts = [value, _norm(value).title()] + ([_short_name(value)] if _short_name(value) else [])
         alts = alts or [value]
+        if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
+            skills = [x.strip() for x in value.split(",") if x.strip()]
+            actions.append({"id": f["id"], "kind": "skills", "value": value, "alts": skills, "from": source,
+                            "label": label, "prompt": bool(f.get("prompt"))})
+            continue
         if kind in ("combobox", "listbutton"):     # the choices only show up after a click
-            actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label})
+            actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
+                            "prompt": bool(f.get("prompt"))})
             continue
         if kind in ("select", "radio"):
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
@@ -365,6 +407,33 @@ READ_FIELDS_JS = r"""
     }
     return '';
   };
+  // What's already picked in a Workday prompt box (shown as a pill next to the box).
+  const chosen = el => {
+    let p = el.parentElement;
+    for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+      const pills = p.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="selectedItemList"] li');
+      if (pills.length) return [...pills].map(text).join(', ');
+      if (others(p, el)) break;
+    }
+    return '';
+  };
+  // An upload box often has only "Upload a file" next to it; the heading above says what it's for.
+  const fileContext = el => {
+    let p = el.parentElement, bits = [];
+    for (let i = 0; i < 8 && p; i++, p = p.parentElement) {
+      bits.push(p.getAttribute('data-automation-id') || '');
+      const h = [...p.querySelectorAll('h1, h2, h3, h4, h5, legend, [role=heading]')]
+        .find(h => h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (h) { bits.push(text(h)); break; }
+    }
+    return bits.join(' ');
+  };
+  // Workday names of the few boxes around this one (kept in the layout file, to improve the filler).
+  const autoChain = el => {
+    let p = el.parentElement, bits = [];
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) if (p.getAttribute('data-automation-id')) bits.push(p.getAttribute('data-automation-id'));
+    return bits.join(' < ').slice(0, 160);
+  };
   // A numbered block the box sits in, like "Work Experience 2" or "Education 1".
   const SECTION = /(work\s*experience|employment|experience|education)\D{0,3}\d+/i;
   const sectionOf = el => {
@@ -386,6 +455,9 @@ READ_FIELDS_JS = r"""
     // A drop-down made of a button and a pop-up list (Workday and others)
     // ...but never a button that would send its form when clicked.
     if (el.tagName === 'BUTTON' && el.type === 'submit' && el.form) continue;
+    // ...and never the site's own menus (language, settings), only real questions.
+    if (el.tagName === 'BUTTON' && /utility|menu|navigation|language|settings/i.test(
+        (el.getAttribute('data-automation-id') || '') + ' ' + (el.id || ''))) continue;
     const type = el.tagName === 'BUTTON' ? 'listbutton' : (el.getAttribute('type') || el.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(type)) continue;
     if (type !== 'file' && !visible(el)) continue;
@@ -411,18 +483,21 @@ READ_FIELDS_JS = r"""
     const id = prefix + (n++);
     el.setAttribute('data-jh', id);
     const auto = el.getAttribute('data-automation-id') || '';
-    const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' ||
-                  auto === 'searchBox';
+    // Workday "prompt" boxes: you type, press Enter, and pick from a list (Country Phone Code, Skills, School)
+    const prompt = auto === 'searchBox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
+    const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
     const date = el.getAttribute('role') === 'spinbutton' || /dateSection/i.test(auto);
     const kind = type === 'listbutton' ? 'listbutton' : el.tagName === 'SELECT' ? 'select' :
                  el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' :
                  combo ? 'combobox' : date ? 'date' : 'text');
     let label = labelOf(el);
-    if (kind === 'file') label = (label + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/[_-]+/g, ' ').trim();
+    if (kind === 'file') label = (label + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '') + ' ' +
+                                  fileContext(el)).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
     out.push({id, kind, label, required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
-              current: kind === 'listbutton' ? text(el) : '', section: sectionOf(el),
-              auto: auto.slice(0, 80), role: el.getAttribute('role') || ''});
+              current: kind === 'listbutton' ? text(el) : prompt ? chosen(el) : '', section: sectionOf(el), prompt,
+              auto: auto.slice(0, 80), role: el.getAttribute('role') || '',
+              uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
   return out;
 }
@@ -472,6 +547,41 @@ def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
     return False
 
 
+def _skill_terms(skill: str) -> list[str]:
+    """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words)."""
+    simpler = re.sub(r"\.?js$", "", skill.strip(), flags=re.I).strip()
+    if simpler == skill.strip() and len(skill.split()) > 2:
+        simpler = " ".join(skill.split()[:2])
+    return [skill] + ([simpler] if simpler and simpler != skill.strip() else [])
+
+
+def _add_skills(frame, box, skills: list[str], enter_ok: bool) -> tuple[list[str], list[str]]:
+    """Workday's skills box: type a skill, (Enter,) pick it from the list; one by one."""
+    added, not_found = [], []
+    for skill in skills[:80]:
+        try:
+            ok = False
+            for term in _skill_terms(skill):
+                box.fill(term[:60], timeout=3000)
+                frame.wait_for_timeout(500)
+                if enter_ok and not frame.locator(OPTIONS).count():
+                    frame.evaluate(NO_SUBMIT_JS)
+                    box.press("Enter")
+                    frame.wait_for_timeout(1200)
+                if _choose(frame, [skill, term]):
+                    ok = True
+                    break
+            (added if ok else not_found).append(skill)
+        except Exception:
+            not_found.append(skill)
+    try:
+        box.fill("", timeout=2000)
+        box.press("Escape")
+    except Exception:
+        pass
+    return added, not_found
+
+
 def _listbutton(frame, box, alts: list[str]) -> bool:
     """A drop-down that is a button: open it, click the matching option, or close it again."""
     frame.evaluate(NO_SUBMIT_JS)
@@ -492,12 +602,19 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
             if a["kind"] in ("combobox", "listbutton"):
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 alts = a.get("alts") or [a["value"]]
-                ok = (_combobox(frame, box, alts, enter_ok=by_id[a["id"]].get("auto") == "searchBox")
+                ok = (_combobox(frame, box, alts, enter_ok=bool(a.get("prompt")))
                       if a["kind"] == "combobox" else _listbutton(frame, box, alts))
                 if ok:
                     done += 1
                 else:
                     missed.append(a["label"])
+                continue
+            if a["kind"] == "skills":
+                added, not_found = _add_skills(frame, frame.locator(f'[data-jh="{a["id"]}"]'), a["alts"],
+                                               enter_ok=bool(a.get("prompt")))
+                done += 1 if added else 0
+                if not_found:
+                    missed.append(f"{a['label']} (not in their list: {', '.join(not_found[:8])})")
                 continue
             if a["kind"] == "radio":
                 idx = by_id[a["id"]]["options"].index(a["value"])
@@ -517,9 +634,11 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     box.check(timeout=3000)
                 elif box.input_value(timeout=2000).strip():   # never overwrite what's there
                     pass
-                elif a["kind"] == "date":                      # date parts want real key presses
-                    box.click(timeout=3000)
-                    box.press_sequentially(a["value"], delay=60, timeout=5000)
+                elif a["kind"] == "date":
+                    # Date parts want real key presses. No click: Workday lays a cover over these boxes,
+                    # so focus the box itself and type.
+                    box.focus(timeout=3000)
+                    box.press_sequentially(a["value"], delay=80, timeout=5000)
                 else:
                     box.fill(a["value"], timeout=3000)
             done += 1
@@ -592,7 +711,8 @@ def run(job_id: int) -> str:
                         continue
                     if not fields:
                         continue
-                    seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required")}
+                    seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required",
+                                                             "prompt", "uxi", "around")}
                                       | {"page": pg.url.split("?")[0][:200]} for f in fields)
                     actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file)

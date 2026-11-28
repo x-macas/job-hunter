@@ -93,8 +93,11 @@ def fill(answer: str, company: str, role: str) -> str:
     return answer.replace("{company}", company).replace("{role}", role)
 
 
-def best(question: str, rows, min_score: float) -> tuple[object, float] | tuple[None, float]:
-    """The saved answer that best fits a form question, if it's close enough."""
+def best(question: str, rows, min_score: float, company: str = "") -> tuple[object, float] | tuple[None, float]:
+    """The saved answer that best fits a form question, if it's close enough.
+    The company's name is left out on both sides: a saved '{company}' matches 'Cisco' in the form."""
+    if company.strip():
+        question = re.sub(re.escape(company.strip()), " ", question, flags=re.I)
     top, top_score = None, 0.0
     for r in rows:
         if not r["answer"]:
