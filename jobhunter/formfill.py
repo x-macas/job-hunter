@@ -7,6 +7,9 @@ Safety (security rule 7):
   cookies from your normal browser.
 - It NEVER clicks Submit or Apply. It types into boxes, picks options, attaches
   your resume, then leaves the window open for you.
+- While the window is open it looks again every 2 seconds, so boxes that show up
+  later (after you press Apply, or on the next step) get filled too. Each box is
+  filled once: what you type or clear is never changed.
 - Consent boxes ("I agree to the privacy policy") are left for you to tick.
 - Passwords, captchas and hidden boxes are never touched.
 - The page is untrusted: we only read the labels of its boxes, nothing on the
@@ -35,6 +38,7 @@ PROFILE_DIR = DATA_DIR / "browser-profile"
 LOCK = DATA_DIR / "formfill.lock"
 LOG = DATA_DIR / "formfill.log"
 WAIT_FOR_YOU = 45 * 60  # seconds the window stays open for you before the helper quits
+LOOK_EVERY_MS = 2000    # how often it looks for new boxes while the window is open
 LABEL_MAX = 300
 
 # (pattern on the box's label, where the value comes from). First match wins.
@@ -183,7 +187,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
 # Runs inside the page: list the visible boxes with their labels. Read only, plus a
 # data-jh attribute on each box so we can find it again.
 READ_FIELDS_JS = r"""
-() => {
+(prefix) => {
   const out = [];
   const seen = new Set();
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
@@ -224,20 +228,25 @@ READ_FIELDS_JS = r"""
     if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(type)) continue;
     if (type !== 'file' && !visible(el)) continue;
     if (el.disabled || el.readOnly) continue;
+    // Each box is looked at once. Boxes that show up later (after you press Apply,
+    // or on the next step) are picked up by a later look.
+    if (el.hasAttribute('data-jh-seen')) continue;
+    el.setAttribute('data-jh-seen', '1');
     if (type === 'radio') {
       const key = 'r:' + el.name;
       if (seen.has(key)) continue;
       seen.add(key);
       const group = [...document.querySelectorAll('input[type=radio]')].filter(r => r.name === el.name);
+      group.forEach(r => r.setAttribute('data-jh-seen', '1'));
       const set = el.closest('fieldset');
       const q = (set ? text(set.querySelector('legend')) : '') || near(el);
-      const id = 'jh' + (n++);
+      const id = prefix + (n++);
       group.forEach((r, i) => r.setAttribute('data-jh', id + '-' + i));
       out.push({id, kind: 'radio', label: q, required: group.some(r => r.required),
                 options: group.map(r => text(r.closest('label')) || (r.labels && r.labels.length ? text(r.labels[0]) : r.value))});
       continue;
     }
-    const id = 'jh' + (n++);
+    const id = prefix + (n++);
     el.setAttribute('data-jh', id);
     const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list';
     const kind = el.tagName === 'SELECT' ? 'select' : el.tagName === 'TEXTAREA' ? 'textarea' :
@@ -341,35 +350,59 @@ def run(job_id: int) -> str:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
-        filled, unanswered, left = 0, [], []
-        for frame in page.frames:   # some forms sit inside a frame (Greenhouse on a company site)
+        resume = tailor.resume_for(job_id)
+        totals = {"filled": 0, "looks": 0}
+        unanswered, left = [], []
+
+        def look() -> int:
+            """Fill the boxes that are new since the last look. Returns how many got filled."""
+            totals["looks"] += 1
+            got = 0
+            for pg in [p for p in ctx.pages if not p.is_closed()]:
+                for frame in pg.frames:   # some forms sit inside a frame (Greenhouse on a company site)
+                    try:
+                        fields = frame.evaluate(READ_FIELDS_JS, f"jh{totals['looks']}x")
+                    except Exception:
+                        continue
+                    if not fields:
+                        continue
+                    actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
+                                           s["answer_match_min"] / 100, resume.exists(), resume)
+                    n, missed = apply_actions(frame, fields, actions)
+                    got += n
+                    unanswered.extend(un + missed)
+                    left.extend(lf)
+                    for a in actions:
+                        if a["from"].startswith("answer #"):
+                            answer_bank.mark_used(conn, int(a["from"][8:]))
+            totals["filled"] += got
+            return got
+
+        def note_it() -> str:
+            filled, ticks = totals["filled"], list(dict.fromkeys(left))
+            msg = (f"Filled {filled} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
+                   + (f" Tick these yourself: {'; '.join(ticks[:5])}." if ticks else "")
+                   + (" If the page has an Apply button, press it in that window: the boxes get filled "
+                      "as soon as they show up." if filled < 3 else ""))
+            cover.put(conn, job_id, "\n".join(dict.fromkeys(unanswered)), "unanswered")
+            cover.put(conn, job_id, msg, "fill_log")
+            return msg
+
+        look()
+        msg = note_it()
+        # Leave the window for you, and keep filling boxes that show up later (after you press
+        # Apply, or on the next step). It never presses anything. Quits when you close the window.
+        deadline = time.time() + WAIT_FOR_YOU
+        while time.time() < deadline:
+            open_pages = [p for p in ctx.pages if not p.is_closed()]
+            if not open_pages:
+                break
             try:
-                fields = frame.evaluate(READ_FIELDS_JS)
+                open_pages[0].wait_for_timeout(LOOK_EVERY_MS)
             except Exception:
-                continue
-            if not fields:
-                continue
-            resume = tailor.resume_for(job_id)
-            actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
-                                   s["answer_match_min"] / 100, resume.exists(), resume)
-            n, missed = apply_actions(frame, fields, actions)
-            filled += n
-            unanswered += un + missed
-            left += lf
-            for a in actions:
-                if a["from"].startswith("answer #"):
-                    answer_bank.mark_used(conn, int(a["from"][8:]))
-        msg = (f"Filled {filled} boxes on {time.strftime('%d %b, %I:%M %p')}."
-               + (f" Tick these yourself: {'; '.join(left[:5])}." if left else "")
-               + ("" if filled else " Nothing to fill on that page: it may need you to press Apply first, "
-                  "then press Fill again."))
-        cover.put(conn, job_id, "\n".join(dict.fromkeys(unanswered)), "unanswered")
-        cover.put(conn, job_id, msg, "fill_log")
-        # Leave the window for you. The helper quits when you close it, or after a while.
-        try:
-            page.wait_for_event("close", timeout=WAIT_FOR_YOU * 1000)
-        except Exception:
-            pass
+                break
+            if look():
+                msg = note_it()
         try:
             ctx.close()
         except Exception:

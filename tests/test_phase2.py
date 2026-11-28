@@ -219,7 +219,7 @@ def test_browser_fills_but_never_submits(tmp_path, monkeypatch):
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(page_file.as_uri())
-        fields = page.evaluate(formfill.READ_FIELDS_JS)
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh")
         labels = {f["label"] for f in fields}
         assert "Password" not in labels and not any("secret" in f["label"] for f in fields)
         actions, unanswered, left = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, True)
@@ -278,7 +278,7 @@ def test_browser_reads_lever_style_questions_and_dropdowns(tmp_path, monkeypatch
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(page_file.as_uri())
-        fields = page.evaluate(formfill.READ_FIELDS_JS)
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh")
         labels = [f["label"] for f in fields]
         assert "Are you comfortable working from Pune?" in labels and "Notice period" in labels
         assert any("resume" in x.lower() for x in labels)
@@ -290,6 +290,44 @@ def test_browser_reads_lever_style_questions_and_dropdowns(tmp_path, monkeypatch
         assert page.input_value("#gender") == ""          # no matching option: cleared, left for you
         assert missed == ["Gender"]
         assert page.eval_on_selector("#resume", "e => e.files.length") == 1
+        assert page.title() != "SUBMITTED"
+        browser.close()
+
+
+# Like Freshteam: the form is on the page but hidden until you press "Apply Now".
+HIDDEN_FORM = """<!doctype html><html><body>
+<a href="#" id="apply" onclick="document.getElementById('f').style.display='block'; return false;">Apply Now</a>
+<div id="f" style="display:none"><form onsubmit="document.title='SUBMITTED'; return false;">
+ <input type="file" name="applicant[resume]" id="resume_upload">
+ <div class="form-group"><label>First Name<span>*</span></label><input type="text" id="applicant[first_name]"></div>
+ <div class="form-group"><label>Last Name</label><input type="text" id="applicant[last_name]"></div>
+ <div class="form-group"><label>Email</label><input type="text" id="applicant[email]"></div>
+ <input type="submit" value="Submit Application"></form></div></body></html>"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_boxes_that_show_up_later_are_filled_once(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "hidden.html"
+    page_file.write_text(HIDDEN_FORM)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        first = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        assert [f["kind"] for f in first] == ["file"]              # the form is still hidden
+        page.click("#apply")                                        # you press Apply Now
+        second = page.evaluate(formfill.READ_FIELDS_JS, "jh2x")
+        assert [f["label"] for f in second] == ["First Name*", "Last Name", "Email"]
+        actions, _, _ = formfill.plan(second, PROFILE, [], "", "Acme", "SDE", 0.6, False)
+        filled, missed = formfill.apply_actions(page, second, actions)
+        assert filled == 3 and missed == []
+        assert page.input_value("[id='applicant[first_name]']") == "Asha"
+        page.fill("[id='applicant[email]']", "")                    # you clear a box on purpose
+        assert page.evaluate(formfill.READ_FIELDS_JS, "jh3x") == []  # nothing is looked at twice
+        assert page.input_value("[id='applicant[email]']") == ""
         assert page.title() != "SUBMITTED"
         browser.close()
 
