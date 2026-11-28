@@ -1,5 +1,7 @@
 """Phase 2 pages: Apply (one job), the Tracker board, and your saved Answers."""
 
+import time
+
 from flask import flash, redirect, render_template, request, url_for
 
 from . import activity, ai, answers, cover, settings_store, tracker
@@ -31,7 +33,17 @@ def apply_job(job_id):
     unanswered = [q for q in cover.get(db, job_id, "unanswered").splitlines() if q.strip()]
     from . import formfill, outreach, tailor
     note = cover.get(db, job_id)
-    return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job),
+    from .config import RESUME_PATH
+    res = tailor.resume_for(job_id)
+    uploads = {
+        "resume": None if not res.exists() else
+        ("the version tailored for this job" if res != RESUME_PATH else
+         f"your main resume (uploaded {time.strftime('%d %b, %I:%M %p', time.localtime(res.stat().st_mtime))})"),
+        "cover": ("this job's own cover note (below)" if note else
+                  "your usual cover letter from the Profile, with this job's company and role put in"
+                  if cover.usual(db, job) else None),
+    }
+    return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job), uploads=uploads,
                            note_is_usual=not note and bool(cover.usual(db, job)),
                            tex=bool(tailor.source()), latex=tailor.compiler() is not None,
                            edits=tailor.saved_edits(db, job_id), tailored=tailor.pdf_path(job_id).exists(),
@@ -242,3 +254,28 @@ def tailored_pdf(job_id):
     if not p.exists():
         return redirect(url_for("pages.apply_job", job_id=job_id))
     return send_file(p, mimetype="application/pdf", download_name=f"resume-job-{job_id}.pdf")
+
+
+@bp.route("/job/<int:job_id>/upload/<what>.pdf")
+def upload_preview(job_id, what):
+    """The exact file the form filler attaches for this job, so you can open it first."""
+    from flask import send_file
+
+    from . import coverfile, formfill, profile_store, tailor
+    db = get_db()
+    job = _job_or_none(db, job_id)
+    if job is None or what not in ("resume", "cover"):
+        return redirect(url_for("pages.today"))
+    name = profile_store.get_all(db).get("full_name") or ""
+    if what == "resume":
+        p = tailor.resume_for(job_id)
+        if not p.exists():
+            flash("No resume uploaded yet. Add it on the Profile page.", "error")
+            return redirect(url_for("pages.apply_job", job_id=job_id))
+        return send_file(p, mimetype="application/pdf", download_name=formfill.upload_name(name, "Resume"))
+    try:   # built fresh from the current note, the same way the form filler does it
+        p = coverfile.make(job_id, cover.get(db, job_id) or cover.usual(db, job), name)
+    except tailor.TailorError as e:
+        flash(str(e), "error")
+        return redirect(url_for("pages.apply_job", job_id=job_id) + "#cover")
+    return send_file(p, mimetype="application/pdf", download_name=formfill.upload_name(name, "Cover_Letter"))

@@ -41,6 +41,22 @@
     {% endif %}
   </div>
   {% if not filler.ready %}<p class="small muted">{{ filler.why }}</p>{% endif %}
+  <div class="stack" id="uploads">
+    <h3>Files the form filler attaches for this job</h3>
+    <p class="small">
+      <strong>Resume:</strong>
+      {% if uploads.resume %}{{ uploads.resume }}.
+        <a href="{{ url_for('pages.upload_preview', job_id=job.id, what='resume') }}" target="_blank" rel="noopener">Open it</a>
+      {% else %}none yet. Upload your resume PDF on the Profile page.{% endif %}
+    </p>
+    <p class="small">
+      <strong>Cover letter:</strong>
+      {% if uploads.cover %}{{ uploads.cover }}.
+        <a href="{{ url_for('pages.upload_preview', job_id=job.id, what='cover') }}" target="_blank" rel="noopener">Open it</a>
+      {% else %}none. Write a cover note below, or add your usual cover letter on the Profile page.{% endif %}
+    </p>
+    <p class="small muted">Opening a file shows exactly what gets attached. If you change the cover note, the next Fill uses the new text.</p>
+  </div>
 </section>
 
 {% if unanswered or fill_log %}
