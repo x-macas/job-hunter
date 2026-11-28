@@ -234,6 +234,8 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
 
 
 SKIP = object()   # a box left alone on purpose (not a question we failed to answer)
+HEARD = re.compile(r"how\s+did\s+you\s+(hear|find|learn|come\s+across)|where\s+did\s+you\s+(hear|find|see)|\bsource\b", re.I)
+NOT_LISTED = ["Other", "Others", "Not Listed", "Other - Not Listed", "Other (Not Listed)"]
 
 
 def _degree_alts(pv: dict) -> list[str]:
@@ -363,6 +365,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if key == "college":
             alts = [value, _norm(value).title()] + ([_short_name(value)] if _short_name(value) else [])
+        if kind in ("select", "radio", "listbutton", "combobox") and HEARD.search(label):
+            alts = [value, "Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website"]
         alts = alts or [value]
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
             have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
@@ -374,7 +378,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if kind in ("combobox", "listbutton"):     # the choices only show up after a click
             actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
-                            "prompt": bool(f.get("prompt"))})
+                            "prompt": bool(f.get("prompt")), "key": key})
             continue
         if kind in ("select", "radio"):
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
@@ -449,9 +453,9 @@ READ_FIELDS_JS = r"""
   const chosen = el => {
     let p = el.parentElement;
     for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+      if (others(p, el)) break;           // reached another question's area: its pills aren't ours
       const pills = p.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="selectedItemList"] li');
       if (pills.length) return [...pills].map(text).join(', ');
-      if (others(p, el)) break;
     }
     return '';
   };
@@ -550,8 +554,9 @@ PICK_JS = r"""
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
                         getComputedStyle(el).visibility !== 'hidden';
   const seen = new Set(), out = [];
+  const PICKED = '[data-automation-id="selectedItemList"], [data-automation-id="selectedItem"]';
   const add = (el, t) => {
-    if (!el || seen.has(el) || !visible(el)) return;
+    if (!el || seen.has(el) || !visible(el) || el.closest(PICKED)) return;   // an existing pick: clicking could remove it
     t = (t || text(el)).trim();
     if (!t || t.length > 150) return;
     seen.add(el);
@@ -804,6 +809,9 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                 alts = a.get("alts") or [a["value"]]
                 ok = (_combobox(frame, box, alts, enter_ok=bool(a.get("prompt")))
                       if a["kind"] == "combobox" else _listbutton(frame, box, alts))
+                if not ok and a.get("key") == "college":     # not in their list: pick "Other" / "Not Listed"
+                    ok = (_combobox(frame, box, NOT_LISTED, enter_ok=bool(a.get("prompt")))
+                          if a["kind"] == "combobox" else _listbutton(frame, box, NOT_LISTED))
                 if ok:
                     done += 1
                 else:

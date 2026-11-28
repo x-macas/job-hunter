@@ -335,3 +335,50 @@ def test_phone_without_leading_zero(tmp_path):
         assert page.input_value("#p4") == "9123456789"            # a different number: never changed
         assert missed == ["WhatsApp (the site keeps adding a 0 or +91 in front)"]
         browser.close()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_other_school_heard_from_and_existing_pills(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "round5.html"
+    page_file.write_text("""<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+<div><label for="src">How Did You Hear About Us?*</label><button type="button" id="src" aria-haspopup="listbox">Select One</button></div>
+<div role="group" aria-labelledby="e1"><h4 id="e1">Education 1</h4>
+ <div><label for="sch">School or University*</label><input id="sch" data-automation-id="searchBox"></div></div>
+<div><label for="sk">Type to Add Skills</label>
+ <ul data-automation-id="selectedItemList"><li role="option" onclick="this.remove(); document.title='PILL REMOVED'">C++ Programming Language</li></ul>
+ <input id="sk" data-uxi-widget-type="selectinput"></div>
+</form><script>
+document.getElementById('src').onclick = e => {
+  const ul = document.createElement('ul'); ul.setAttribute('role', 'listbox');
+  ['Cisco Jobs Career Site', 'From a Recruiter/Sourcer', 'LinkedIn', 'Word Of Mouth'].forEach(o => {
+    const li = document.createElement('li'); li.setAttribute('role', 'option'); li.textContent = o;
+    li.onclick = () => { e.target.textContent = o; ul.remove(); }; ul.appendChild(li); });
+  document.body.appendChild(ul); };
+for (const id of ['sch', 'sk']) document.getElementById(id).addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  document.querySelectorAll('.res').forEach(x => x.remove());
+  const q = e.target.value.toLowerCase(), box = document.createElement('div'); box.className = 'res';
+  const all = id === 'sch' ? ['Other', 'Oxford University'] : ['C++ Programming Language', 'C++ STL', 'STDs'];
+  const hits = all.filter(o => o.toLowerCase().includes(q));
+  (hits.length ? hits : ['No Items.']).forEach(o => { const d = document.createElement('div');
+    d.setAttribute('data-automation-id', 'promptOption'); d.textContent = o;
+    d.onclick = () => { e.target.dataset.picked = (e.target.dataset.picked || '') + o + ';'; box.remove(); }; box.appendChild(d); });
+  document.body.appendChild(box); });
+</script></body></html>""")
+    prof = {"college": "National Institute of Technology, Raipur", "form_skills": "C++, C++ STL"}
+    saved = [{"id": 1, "question": "How did you hear about this job?", "answer": "I found it on the {company} careers page."}]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        actions, _, _ = formfill.plan(fields, prof, saved, "", "Cisco", "SDE", 0.6, False)
+        formfill.apply_actions(page, fields, actions)
+        assert page.inner_text("#src") == "Cisco Jobs Career Site"
+        assert page.eval_on_selector("#sch", "e => e.dataset.picked") == "Other;"     # not in their list
+        assert page.eval_on_selector("#sk", "e => e.dataset.picked") == "C++ STL;"    # C++ was already there
+        assert page.title() == ""                                                    # the pill was never clicked
+        browser.close()
