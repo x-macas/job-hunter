@@ -382,3 +382,17 @@ for (const id of ['sch', 'sk']) document.getElementById(id).addEventListener('ke
         assert page.eval_on_selector("#sk", "e => e.dataset.picked") == "C++ STL;"    # C++ was already there
         assert page.title() == ""                                                    # the pill was never clicked
         browser.close()
+
+
+def test_school_only_ever_your_own():
+    names = formfill._school_names({"college": "National Institute of Technology, Raipur"})
+    assert formfill._school_search_words(names) == ["Raipur", "National Institute of Technology"]
+    near_misses = ["Raipur Institute of Technology", "Government Engineering College Raipur",
+                   "National Institute of Technology Rourkela", "National Institute of Technology"]
+    assert formfill.pick_school(names, near_misses) is None
+    assert formfill.pick_school(names, near_misses + ["NIT Raipur"]) == "NIT Raipur"
+    # what you wrote for job sites comes first
+    mine = formfill._school_names({"college": "National Institute of Technology, Raipur",
+                                   "college_alts": "NIT Raipur (Chhattisgarh)"})
+    assert mine[0] == "NIT Raipur (Chhattisgarh)"
+    assert formfill.pick_school(mine, ["NIT Raipur (Chhattisgarh)"]) == "NIT Raipur (Chhattisgarh)"

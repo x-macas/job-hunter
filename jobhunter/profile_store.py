@@ -63,6 +63,9 @@ FIELDS = [
           group="Address and phone"),
     Field("degree_level", "Degree level", help="Words a degree list might use, comma separated. "
           "For example: Bachelor of Technology, B.Tech, Bachelor's", group="Education details"),
+    Field("college_alts", "University name on job sites", help="If a site's school list spells your university "
+          "differently, or you had to pick something else (like 'Other'), write that exact text here. "
+          "Comma separated. These are tried first.", group="Education details"),
     Field("field_of_study", "Field of study", help="For example: Electronics and Communication Engineering",
           group="Education details"),
     Field("edu_start_year", "College start year", help="For example: 2022", group="Education details"),

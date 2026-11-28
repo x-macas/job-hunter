@@ -173,7 +173,8 @@ def profile_values(prof: dict) -> dict:
          ("full_name", "email", "phone", "linkedin_url", "github_url", "portfolio_url", "expected_ctc",
           "current_ctc", "notice_period", "relocate", "grad_year", "cgpa", "college", "degree", "city",
           "current_company", "country", "address_line1", "address_line2", "state", "postal_code",
-          "phone_type", "phone_code", "degree_level", "field_of_study", "edu_start_year", "form_skills")}
+          "phone_type", "phone_code", "degree_level", "field_of_study", "edu_start_year", "form_skills",
+          "college_alts")}
     v["none"] = ""
     parts = v["full_name"].split()
     # Two boxes: "A B C" -> first "A B", last "C". With a middle name box: "A" / "B" / "C".
@@ -364,7 +365,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 unanswered.append(label)
             continue
         if key == "college":
-            alts = [value, _norm(value).title()] + ([_short_name(value)] if _short_name(value) else [])
+            alts = _school_names(pv)
         if kind in ("select", "radio", "listbutton", "combobox") and HEARD.search(label):
             alts = [value, "Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website"]
         alts = alts or [value]
@@ -618,7 +619,7 @@ NO_SUBMIT_JS = """() => {
 }"""
 
 
-def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
+def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None) -> bool:
     """A custom drop-down you type into: type the answer, then click an option only if its text
     really matches. Workday's search boxes show choices only after Enter (enter_ok); Enter is
     pressed only there, with form submits blocked. If nothing matches, the box is cleared."""
@@ -629,7 +630,7 @@ def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
         if enter_ok:                                  # Workday searches only after Enter
             frame.evaluate(NO_SUBMIT_JS)
             box.press("Enter")
-        if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0):
+        if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0, picker=picker):
             return True
         box.fill("", timeout=2000)
     box.press("Escape")
@@ -662,6 +663,34 @@ def pick_skill(skill: str, options: list[str], terms: list[str] | None = None) -
         paren = re.search(r"\(([^)]*)\)", o)
         if _skill_key(o) in keys or (paren and _norm(paren.group(1)) in {want} | keys):
             return o
+    return None
+
+
+def _school_names(pv: dict) -> list[str]:
+    """Your university's names to look for: the ones you wrote for job sites first, then the usual ones."""
+    own = [x.strip() for x in pv.get("college_alts", "").split(",") if x.strip()]
+    value = pv.get("college", "")
+    names = own + [value, _norm(value).title()] + ([_short_name(value)] if _short_name(value) else [])
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _school_search_words(names: list[str]) -> list[str]:
+    """Shorter searches for a long school name: the place ('Raipur') and the main part."""
+    out = []
+    for n in names:
+        head, _, rest = n.partition(",")
+        out += [w for w in (rest.strip(), head.strip()) if w and w != n]
+    return list(dict.fromkeys(out))
+
+
+def pick_school(names: list[str], options: list[str]) -> str | None:
+    """Only an option that is your university: the same name, or the name inside a longer one
+    ('National Institute of Technology Raipur (NIT Raipur)'). Never a different school in the same city."""
+    for n in names:
+        want = _norm(n)
+        hits = [o for o in options if want and (_norm(o) == want or f" {want} " in f" {_norm(o)} ")]
+        if hits:
+            return min(hits, key=len)
     return None
 
 
@@ -788,11 +817,11 @@ def _upload_took(frame, box, name: str) -> bool:
     return False
 
 
-def _listbutton(frame, box, alts: list[str]) -> bool:
+def _listbutton(frame, box, alts: list[str], picker=None) -> bool:
     """A drop-down that is a button: open it, click the matching option, or close it again."""
     frame.evaluate(NO_SUBMIT_JS)
     box.click(timeout=3000)
-    if _choose(frame, alts, wait_ms=1500):
+    if _choose(frame, alts, wait_ms=1500, picker=picker):
         return True
     box.press("Escape")
     return False
@@ -807,11 +836,20 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
             if a["kind"] in ("combobox", "listbutton"):
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 alts = a.get("alts") or [a["value"]]
-                ok = (_combobox(frame, box, alts, enter_ok=bool(a.get("prompt")))
-                      if a["kind"] == "combobox" else _listbutton(frame, box, alts))
-                if not ok and a.get("key") == "college":     # not in their list: pick "Other" / "Not Listed"
-                    ok = (_combobox(frame, box, NOT_LISTED, enter_ok=bool(a.get("prompt")))
-                          if a["kind"] == "combobox" else _listbutton(frame, box, NOT_LISTED))
+                if a.get("key") == "college":
+                    # Search with the names, then with single words like "Raipur", but only ever pick
+                    # an option that is really your university (never "Raipur Institute of Technology").
+                    names = alts
+                    picker = lambda texts, ns=names: pick_school(ns, texts)
+                    terms = names + _school_search_words(names)
+                    ok = (_combobox(frame, box, terms, enter_ok=bool(a.get("prompt")), picker=picker)
+                          if a["kind"] == "combobox" else _listbutton(frame, box, names, picker=picker))
+                    if not ok:                               # not in their list: pick "Other" / "Not Listed"
+                        ok = (_combobox(frame, box, NOT_LISTED, enter_ok=bool(a.get("prompt")))
+                              if a["kind"] == "combobox" else _listbutton(frame, box, NOT_LISTED))
+                else:
+                    ok = (_combobox(frame, box, alts, enter_ok=bool(a.get("prompt")))
+                          if a["kind"] == "combobox" else _listbutton(frame, box, alts))
                 if ok:
                     done += 1
                 else:
