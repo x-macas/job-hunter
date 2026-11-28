@@ -282,3 +282,26 @@ def test_presses_add_and_reads_checkbox_results(tmp_path):
         assert "Ravi_Kumar_Verma_Resume.pdf uploaded" in page.inner_text("#uploaded")
         assert page.title() == ""
         browser.close()
+
+
+def test_skills_never_pick_look_alikes():
+    """The wrong picks from the real Cisco form (29 Nov) must never happen again."""
+    p, t = formfill.pick_skill, formfill._skill_terms
+    look_alikes = ["C NMR", "Java 3D", "Python IDLE", "U-SQL", "C++ STL", "PC Operating Systems", "CSS HTML",
+                   "Flask-RESTful", "Web Development", "Mongodb Sharding", "Thea Render", "Arduino IDE", "Authentication"]
+    for skill in ["C++", "C", "Java", "Python", "SQL", "STL", "Operating Systems", "HTML", "CSS", "Flask",
+                  "Full-Stack Web Development", "MongoDB", "Render", "Arduino", "JWT Authentication"]:
+        assert p(skill, look_alikes, t(skill)) is None, skill
+    right = {"C++": "C++ (Programming Language)", "Java": "Java (Programming Language)", "Firebase": "Google Firebase",
+             "SMTP": "Simple Mail Transfer Protocol (SMTP)", "HTML": "HTML5", "Node.js": "Node.js",
+             "Object Oriented Programming": "Object-Oriented Programming (OOP)",
+             "Data Structures and Algorithms": "Data Structures"}
+    for skill, option in right.items():
+        assert p(skill, look_alikes + [option], t(skill)) == option, skill
+
+
+def test_skills_already_there_are_not_added_again():
+    fields = [{"id": "s", "kind": "combobox", "label": "Type to Add Skills", "prompt": True,
+               "current": "Java (Programming Language), Google Firebase"}]
+    actions, _, _ = formfill.plan(fields, {"form_skills": "Java, Firebase, Python"}, [], "", "A", "B", 0.6, False)
+    assert actions[0]["kind"] == "skills" and actions[0]["alts"] == ["Python"]

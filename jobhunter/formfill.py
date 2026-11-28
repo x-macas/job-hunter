@@ -223,6 +223,8 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
         hits = [o for o in options if len(_norm(o)) >= 4 and f" {_norm(o)} " in f" {na} "]
         if hits:
             return max(hits, key=len)
+    if len(na.split()) < 3:
+        return None          # a short answer that matched nothing exactly: don't guess ("C++" is not "C NMR")
     best, score = None, 0.0
     for o in options:
         sc = answer_bank.similarity(answer, o)
@@ -317,7 +319,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if kind == "listbutton" and not PLACEHOLDER.match(f.get("current") or ""):
             continue                                  # a choice is already made: leave it
-        if f.get("prompt") and (f.get("current") or "").strip():
+        if f.get("prompt") and (f.get("current") or "").strip() and not re.search(r"\bskills?\b", label, re.I):
             continue                                  # a Workday prompt that already has a pick
         if kind == "listbutton" and " " not in label and re.search(r"[a-z][A-Z]", label):
             continue                                  # a code name, not a question (a site menu)
@@ -363,7 +365,10 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             alts = [value, _norm(value).title()] + ([_short_name(value)] if _short_name(value) else [])
         alts = alts or [value]
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
-            skills = [x.strip() for x in value.split(",") if x.strip()]
+            have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
+            skills = [x.strip() for x in value.split(",") if x.strip() and _skill_key(x) not in have]
+            if not skills:
+                continue
             actions.append({"id": f["id"], "kind": "skills", "value": value, "alts": skills, "from": source,
                             "label": label, "prompt": bool(f.get("prompt"))})
             continue
@@ -564,6 +569,8 @@ PICK_JS = r"""
   return out;
 }"""
 _pick_round = [0]
+# Choices seen for questions that found no match: saved in the layout file so the filler can learn them.
+NO_MATCH: list[dict] = []
 
 
 def _choices(frame) -> list[dict]:
@@ -574,19 +581,20 @@ def _choices(frame) -> list[dict]:
         return []
 
 
-def _choose(frame, alts: list[str], wait_ms: int = 0) -> bool:
+def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None) -> bool:
     """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
     choices to show up (search results can be slow). Returns True if one was clicked."""
     waited = 0
     while True:
         cands = _choices(frame)
         texts = [c["text"] for c in cands]
-        for a in alts:
-            pick = _pick_option(a, texts)
+        picks = [picker(texts)] if picker else [_pick_option(a, texts) for a in alts]
+        for pick in picks:
             if pick is not None:
                 frame.locator(f'[data-jh-opt="{cands[texts.index(pick)]["id"]}"]').first.click(timeout=3000)
                 return True
         if waited >= wait_ms:
+            NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
             return False
         frame.wait_for_timeout(500)
         waited += 500
@@ -623,6 +631,35 @@ def _combobox(frame, box, alts: list[str], enter_ok: bool = False) -> bool:
     return False
 
 
+SKILL_FILLER = re.compile(r"\b(programming\s+languages?|programming|languages?|frameworks?|library|libraries|"
+                          r"software|database|db|tools?)\b")
+VENDOR = re.compile(r"^(google|microsoft|amazon|apache|oracle)\s+")
+
+
+def _skill_key(text: str) -> str:
+    """A skill's core name: 'Java (Programming Language)' -> 'java', 'Google Firebase' -> 'firebase',
+    'React.js' -> 'react', 'HTML5' -> 'html'. 'Java 3D' stays 'java 3d': a different skill."""
+    n = _norm(re.sub(r"\([^)]*\)", " ", text))
+    n = re.sub(r"\s*\bjs$", "", n)
+    n = re.sub(r"(?<=[a-z+#])\s*\d+(\s\d+)*$", "", n)
+    n = VENDOR.sub("", SKILL_FILLER.sub(" ", n).strip())
+    return " ".join(n.split())
+
+
+def pick_skill(skill: str, options: list[str], terms: list[str] | None = None) -> str | None:
+    """The option that really is this skill, or None. Never a look-alike."""
+    want = _norm(skill)
+    for o in options:
+        if _norm(o) == want:
+            return o
+    keys = {_skill_key(t) for t in [skill] + (terms or [])} - {""}
+    for o in options:
+        paren = re.search(r"\(([^)]*)\)", o)
+        if _skill_key(o) in keys or (paren and _norm(paren.group(1)) in {want} | keys):
+            return o
+    return None
+
+
 def _skill_terms(skill: str) -> list[str]:
     """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words)."""
     simpler = re.sub(r"\.?js$", "", skill.strip(), flags=re.I).strip()
@@ -643,7 +680,8 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool) -> tuple[list[str
                 if enter_ok:
                     frame.evaluate(NO_SUBMIT_JS)
                     box.press("Enter")
-                if _choose(frame, [skill, term], wait_ms=3000 if enter_ok else 0):
+                if _choose(frame, [skill], wait_ms=3000 if enter_ok else 0,
+                           picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_terms(sk))):
                     ok = True
                     break
             (added if ok else not_found).append(skill)
@@ -846,6 +884,10 @@ def run(job_id: int) -> str:
             got = 0
             for pg in [p for p in ctx.pages if not p.is_closed()]:
                 for frame in pg.frames:   # some forms sit inside a frame (Greenhouse on a company site)
+                    for miss in NO_MATCH:
+                        seen_boxes.append({"kind": "no-match", "label": ", ".join(miss["wanted"])[:200],
+                                           "choices": miss["choices"], "page": pg.url.split("?")[0][:200]})
+                    NO_MATCH.clear()
                     for kind in add_blocks(frame, want_blocks, block_clicks):
                         seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})",
                                            "page": pg.url.split("?")[0][:200]})
