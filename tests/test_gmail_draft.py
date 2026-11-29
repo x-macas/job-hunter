@@ -39,3 +39,13 @@ def test_draft_needs_gmail_connected(monkeypatch):
     monkeypatch.setattr(gmail, "load", lambda: {})
     with pytest.raises(gmail.GmailError, match="isn't connected"):
         gmail.save_draft("", "s", "b")
+
+
+def test_reply_draft_sits_in_the_thread(monkeypatch):
+    box = FakeBox()
+    monkeypatch.setattr(gmail, "load", lambda: {"email": "me@gmail.com", "app_password": "x" * 16})
+    monkeypatch.setattr(gmail, "_imap", lambda a, p: box)
+    gmail.save_draft("help@example.com", "Re: SR 1 - help", "Thanks.", in_reply_to="<abc@example.com>")
+    msg = email.message_from_bytes(box.appended[0][2], policy=email.policy.default)
+    assert msg["In-Reply-To"] == "<abc@example.com>" and msg["References"] == "<abc@example.com>"
+    assert msg["To"] == "help@example.com"

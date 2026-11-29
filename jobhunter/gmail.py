@@ -129,8 +129,10 @@ def _drafts_folder(box) -> str:
     return "[Gmail]/Drafts"
 
 
-def save_draft(to: str, subject: str, body: str, attachment: tuple[str, bytes] | None = None) -> str:
+def save_draft(to: str, subject: str, body: str, attachment: tuple[str, bytes] | None = None,
+               in_reply_to: str | None = None) -> str:
     """Put an email in your Gmail Drafts folder. It is NOT sent: you open Drafts and press Send yourself.
+    With in_reply_to (the other email's Message-ID) it sits in that email's thread as a reply.
     Returns its Message-ID."""
     d = load()
     if not d:
@@ -141,6 +143,8 @@ def save_draft(to: str, subject: str, body: str, attachment: tuple[str, bytes] |
         msg["To"] = to
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain=d["email"].split("@")[-1])
+    if in_reply_to:
+        msg["In-Reply-To"] = msg["References"] = in_reply_to
     msg.set_content(body)
     if attachment:
         name, data = attachment
