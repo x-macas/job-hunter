@@ -210,6 +210,11 @@
   "name": "HackerRank"
  },
  {
+  "ats": "ashby",
+  "slug": "handshake",
+  "name": "Handshake"
+ },
+ {
   "ats": "lever",
   "slug": "hevodata",
   "name": "Hevo Data"
