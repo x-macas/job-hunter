@@ -470,3 +470,21 @@ def test_cover_letter_goes_into_general_attachments_box(tmp_path):
     # No cover letter made: nothing goes in the general box
     actions, _, _ = formfill.plan(taleo, PROFILE, [], "", "A", "B", 0.6, True, resume, None)
     assert {a["id"] for a in actions if a["kind"] == "file"} == {"r"}
+
+
+def test_resume_already_attached_then_cover_letter_goes_in_attachments(tmp_path):
+    """Taleo's later page has only an Attachments box, and the resume is already in it."""
+    cover = tmp_path / "cover.pdf"
+    cover.write_bytes(b"%PDF cover")
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF resume")
+    fields = [{"id": "a", "kind": "file", "label": "Select a file AttachedFilesBlock uploadedFile Attachments"},
+              {"id": "k", "kind": "checkbox", "label": "AttachedFilesBlock j id id34pc9:0:resumeselectionid"}]
+    assert formfill._lists_attached_file(fields)
+    assert not formfill._lists_attached_file(fields[:1])
+    actions, _, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, True, resume, cover, resume_done=True)
+    assert [(a["id"], a["from"]) for a in actions if a["kind"] == "file"] == [("a", "cover letter file")]
+    # Both already in: nothing more is attached
+    actions, _, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, True, resume, cover,
+                                  resume_done=True, cover_done=True)
+    assert not [a for a in actions if a["kind"] == "file"]

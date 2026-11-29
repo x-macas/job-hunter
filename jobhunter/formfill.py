@@ -294,9 +294,11 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
-         cover_file=None, cover_done=False) -> tuple[list[dict], list[str], list[str]]:
+         cover_file=None, cover_done=False, resume_done=False) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
+    resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
+    upload box is not guessed to be the resume box.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
@@ -306,7 +308,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     # and nothing else on the page is clearly the resume box.
     plain_uploads = [f for f in fields if f.get("kind") == "file" and not RESUME.search(f.get("label") or "")
                      and not COVER.search(f.get("label") or "") and not OTHER_FILE.search(f.get("label") or "")]
-    resume_box_known = any(f.get("kind") == "file" and RESUME.search(f.get("label") or "") for f in fields)
+    resume_box_known = resume_done or any(f.get("kind") == "file" and RESUME.search(f.get("label") or "")
+                                          for f in fields)
     cover_box_known = any(f.get("kind") == "file" and COVER.search(f.get("label") or "") for f in fields)
     cover_spot = None   # the general Attachments box the cover letter goes into, if any
     if cover_file and not cover_done and not cover_box_known:
@@ -830,6 +833,20 @@ def _type_phone(frame, box, phone: str) -> None:
     frame.wait_for_timeout(300)
 
 
+def _on_page(frame, name: str) -> bool:
+    """The page already shows this file name (it was attached before, maybe in an earlier fill)."""
+    try:
+        return bool(name) and bool(frame.evaluate("n => document.body.innerText.includes(n)", name))
+    except Exception:
+        return False
+
+
+def _lists_attached_file(fields: list[dict]) -> bool:
+    """The page has a row for a file that's already attached (Taleo shows a 'use as resume' tick box for it)."""
+    return any(f.get("kind") == "checkbox" and re.search(r"resume\s*selection", f.get("label") or "", re.I)
+               for f in fields)
+
+
 def _upload_took(frame, box, name: str) -> bool:
     """The file is in the box, or the page now shows its name (Workday takes the file and empties the box)."""
     for _ in range(8):
@@ -1009,9 +1026,12 @@ def run(job_id: int) -> str:
                                                              "prompt", "uxi", "around")}
                                       | {"page": pg.url.split("?")[0][:200]} for f in fields)
                     cover_name = upload_name(prof.get("full_name") or "", "Cover_Letter")
+                    resume_name = upload_name(prof.get("full_name") or "", "Resume")
                     actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
-                                           cover_done=cover_name in attached)
+                                           cover_done=cover_name in attached or _on_page(frame, cover_name),
+                                           resume_done=resume_name in attached or _on_page(frame, resume_name)
+                                           or _lists_attached_file(fields))
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
                     for a in actions:
