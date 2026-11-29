@@ -73,7 +73,7 @@ PROFILE_RULES = [
     (r"\bc?gpa\b|\bcgpa\b", "cgpa"),
     (r"college|university|school\s*name|institut", "college"),
     (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
-    (r"degree|qualification", "degree"),
+    (r"degree|qualification|^\s*education\s*\*?\s*$|highest\s+education", "degree"),
     (r"current\s*(company|employer|organi[sz]ation)", "current_company"),
     (r"\bskills?\b", "form_skills"),
     (r"country(?!.*(citizen|passport|nationality))", "country"),
@@ -368,6 +368,9 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             alts = _school_names(pv)
         if kind in ("select", "radio", "listbutton", "combobox") and HEARD.search(label):
             alts = [value, "Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website"]
+        if f.get("itype") == "number" and isinstance(value, str) and not re.fullmatch(r"\s*\d[\d,]*(\.\d+)?\s*", value):
+            unanswered.append(f"{label} (this box takes only a number)")
+            continue
         alts = alts or [value]
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
             have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
@@ -422,6 +425,12 @@ READ_FIELDS_JS = r"""
         const t = text(l);
         if (t && !WEAK.test(t)) return t;
       }
+      // Plain text just above the box ("First Name" in a div above it), if it holds no other box
+      const prev = p.previousElementSibling;
+      if (prev && !prev.querySelector('input, select, textarea, button')) {
+        const t = text(prev);
+        if (t && t.length <= 80 && !WEAK.test(t)) return t;
+      }
     }
     return '';
   };
@@ -432,8 +441,10 @@ READ_FIELDS_JS = r"""
     const by = el.getAttribute('aria-labelledby');
     if (!t && by) t = by.split(/\s+/).map(id => text(document.getElementById(id))).join(' ').trim();
     if (!t || WEAK.test(t)) t = near(el) || t;
+    // grey hint text inside the box ("YOUR FIRST NAME"), but not masks like "XXXXXX"
+    const ph = (el.getAttribute('placeholder') || '').trim();
+    if ((!t || WEAK.test(t)) && ph && !/^[x0-9\s\-()+./]*$/i.test(ph)) t = ph;
     if (!t || WEAK.test(t)) t = (t + ' ' + (el.id || el.getAttribute('name') || '').replace(/[_-]+/g, ' ')).trim();
-    if (!t) t = el.getAttribute('placeholder') || '';
     if (DATE.test(t)) { const g = groupLabel(el); if (g) t = g + ' ' + t; }   // "Month" -> "From Month"
     return t;
   };
@@ -539,7 +550,7 @@ READ_FIELDS_JS = r"""
     out.push({id, kind, label, required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
               current: kind === 'listbutton' ? text(el) : prompt ? chosen(el) : '', section: sectionOf(el), prompt,
-              auto: auto.slice(0, 80), role: el.getAttribute('role') || '',
+              auto: auto.slice(0, 80), role: el.getAttribute('role') || '', itype: (el.getAttribute('type') || '').toLowerCase(),
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
   return out;

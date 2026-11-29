@@ -396,3 +396,47 @@ def test_school_only_ever_your_own():
                                    "college_alts": "NIT Raipur (Chhattisgarh)"})
     assert mine[0] == "NIT Raipur (Chhattisgarh)"
     assert formfill.pick_school(mine, ["NIT Raipur (Chhattisgarh)"]) == "NIT Raipur (Chhattisgarh)"
+
+
+def _row(title, attrs):
+    return (f'<div class="flex flex-col"><p class="text-sm">{title}</p>'
+            f'<div class="outline rounded w-full"><input class="w-full" {attrs}></div></div>')
+
+
+MAGICPIN_LIKE = ("""<!doctype html><html><body><div role="dialog"><p>PLEASE ADD BELOW DETAILS</p><div class="grid">"""
+                 + _row("First Name", 'type="text" name="group276" placeholder="YOUR FIRST NAME"')
+                 + _row("Last Name", 'type="text" name="group272" placeholder="YOUR LAST NAME"')
+                 + _row("Email", 'type="email" name="group276_One" placeholder="your@email.com"')
+                 + _row("Phone Number", 'type="tel" name="group272_One" placeholder="XXXXXXXXXX"')
+                 + _row("Current CTC", 'type="number" name="group276_Two" placeholder="XXXXXX"')
+                 + _row("Expected CTC", 'type="number" name="group272_Two" placeholder="XXXXXXX"')
+                 + _row("Notice Period", 'type="text" name="group276_Three" placeholder="Enter Notice Period"')
+                 + _row("Location", 'type="text" name="group276_Three" placeholder="Enter your current Location"')
+                 + _row("Education", 'type="text" name="group276_Three" placeholder="Enter your Education Qualification"')
+                 + """</div></div></body></html>""")
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_labels_from_text_above_the_box(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "magicpin.html"
+    page_file.write_text(MAGICPIN_LIKE)
+    prof = {"full_name": "Ravi Kumar Verma", "email": "ravi@example.com", "phone": "9876543210", "city": "Bhopal",
+            "notice_period": "Immediate", "degree": "B.Tech, Electronics and Communication Engineering"}
+    saved = [{"id": 1, "question": "What is your expected CTC?", "answer": "10 LPA or more, open to talk"}]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        assert [f["label"] for f in fields] == ["First Name", "Last Name", "Email", "Phone Number", "Current CTC",
+                                                "Expected CTC", "Notice Period", "Location", "Education"]
+        actions, unanswered, _ = formfill.plan(fields, prof, saved, "", "Magicpin", "SDE-1", 0.6, False)
+        formfill.apply_actions(page, fields, actions)
+        vals = page.eval_on_selector_all("input", "els => els.map(e => e.value)")
+        assert vals == ["Ravi Kumar", "Verma", "ravi@example.com", "9876543210", "", "", "Immediate", "Bhopal",
+                        "B.Tech, Electronics and Communication Engineering"]
+        assert "Expected CTC (this box takes only a number)" in unanswered
+        browser.close()
