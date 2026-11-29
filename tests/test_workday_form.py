@@ -440,3 +440,33 @@ def test_labels_from_text_above_the_box(tmp_path):
                         "B.Tech, Electronics and Communication Engineering"]
         assert "Expected CTC (this box takes only a number)" in unanswered
         browser.close()
+
+
+def test_cover_letter_goes_into_general_attachments_box(tmp_path):
+    cover = tmp_path / "cover.pdf"
+    cover.write_bytes(b"%PDF cover")
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF resume")
+    taleo = [{"id": "r", "kind": "file", "label": "ResumeUploadInputFile Your CV is full of valuable information"},
+             {"id": "a1", "kind": "file", "label": "Select a file AttachedFilesBlock uploadedFile Attachments"},
+             {"id": "a2", "kind": "file", "label": "Select a file AttachedFilesBlock uploadedFile Attachments"}]
+    actions, _, _ = formfill.plan(taleo, PROFILE, [], "", "A", "B", 0.6, True, resume, cover)
+    files = {a["id"]: a["from"] for a in actions if a["kind"] == "file"}
+    assert files == {"r": "resume", "a1": "cover letter file"}       # one copy only
+    # Already attached on an earlier look (the page reloaded): not again
+    actions, _, _ = formfill.plan(taleo, PROFILE, [], "", "A", "B", 0.6, True, resume, cover, cover_done=True)
+    assert {a["id"] for a in actions if a["kind"] == "file"} == {"r"}
+    # The form has its own cover letter box: that one gets it, the general box stays empty
+    own = taleo + [{"id": "c", "kind": "file", "label": "Cover letter"}]
+    actions, _, _ = formfill.plan(own, PROFILE, [], "", "A", "B", 0.6, True, resume, cover)
+    assert {a["id"]: a["from"] for a in actions if a["kind"] == "file"} == {"r": "resume", "c": "cover letter file"}
+    # The only upload box on the page and no resume box: it still gets the resume, not the cover letter
+    actions, _, _ = formfill.plan([taleo[1]], PROFILE, [], "", "A", "B", 0.6, True, resume, cover)
+    assert [a["from"] for a in actions if a["kind"] == "file"] == ["resume"]
+    # A box for one certain paper is never used for the cover letter
+    actions, _, _ = formfill.plan([taleo[0], {"id": "t", "kind": "file", "label": "Attach your transcript"}],
+                                  PROFILE, [], "", "A", "B", 0.6, True, resume, cover)
+    assert {a["id"] for a in actions if a["kind"] == "file"} == {"r"}
+    # No cover letter made: nothing goes in the general box
+    actions, _, _ = formfill.plan(taleo, PROFILE, [], "", "A", "B", 0.6, True, resume, None)
+    assert {a["id"] for a in actions if a["kind"] == "file"} == {"r"}

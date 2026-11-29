@@ -107,9 +107,16 @@ NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature", re.I
 CONSENT = re.compile(r"\bi\s+(agree|accept|consent|confirm|acknowledge|certify)|privacy\s*policy|terms|consent", re.I)
 RESUME = re.compile(r"resume|\bcv\b|curriculum", re.I)
 COVER = re.compile(r"cover\s*letter|cover\s*note|motivation", re.I)
+# Upload boxes for one certain kind of paper (not the resume, not the cover letter).
+_SPECIFIC_FILE = (r"transcript|certificate|mark\s*sheet|photo|picture|passport|aadhaar|pan\b|id\s*proof|"
+                  r"portfolio|sample|writing|payslip|pay\s*slip|offer\s*letter|relieving")
+SPECIFIC_FILE = re.compile(_SPECIFIC_FILE, re.I)
 # Upload boxes for something other than the resume: never guess the resume into these.
-OTHER_FILE = re.compile(r"transcript|certificate|mark\s*sheet|photo|picture|passport|aadhaar|pan\b|id\s*proof|"
-                        r"portfolio|sample|writing|payslip|pay\s*slip|offer\s*letter|relieving|other", re.I)
+OTHER_FILE = re.compile(_SPECIFIC_FILE + r"|other", re.I)
+# A general box for extra files ("Attachments", "Additional documents"). When the form has no
+# cover letter box of its own, the cover letter goes here.
+ATTACH_FILE = re.compile(r"attach|additional\s*(file|document|info)|supporting\s*(file|document)|"
+                         r"other\s*(file|document)|more\s*(file|document)", re.I)
 
 
 def status() -> dict:
@@ -287,8 +294,9 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
-         cover_file=None) -> tuple[list[dict], list[str], list[str]]:
+         cover_file=None, cover_done=False) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
+    cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
@@ -299,6 +307,14 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     plain_uploads = [f for f in fields if f.get("kind") == "file" and not RESUME.search(f.get("label") or "")
                      and not COVER.search(f.get("label") or "") and not OTHER_FILE.search(f.get("label") or "")]
     resume_box_known = any(f.get("kind") == "file" and RESUME.search(f.get("label") or "") for f in fields)
+    cover_box_known = any(f.get("kind") == "file" and COVER.search(f.get("label") or "") for f in fields)
+    cover_spot = None   # the general Attachments box the cover letter goes into, if any
+    if cover_file and not cover_done and not cover_box_known:
+        cover_spot = next((f for f in fields if f.get("kind") == "file" and ATTACH_FILE.search(f.get("label") or "")
+                           and not RESUME.search(f.get("label") or "")
+                           and not SPECIFIC_FILE.search(f.get("label") or "")
+                           and not (len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known)),
+                          None)
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]
         kind = f.get("kind", "text")
@@ -310,7 +326,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
                                 "from": "resume", "label": label,
                                 "file_name": upload_name(prof.get("full_name", ""), "Resume")})
-            elif COVER.search(label) and cover_file:
+            elif (COVER.search(label) or f is cover_spot) and cover_file:
                 actions.append({"id": f["id"], "kind": "file", "value": str(cover_file),
                                 "from": "cover letter file", "label": label,
                                 "file_name": upload_name(prof.get("full_name", ""), "Cover_Letter")})
@@ -992,8 +1008,10 @@ def run(job_id: int) -> str:
                     seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required",
                                                              "prompt", "uxi", "around")}
                                       | {"page": pg.url.split("?")[0][:200]} for f in fields)
+                    cover_name = upload_name(prof.get("full_name") or "", "Cover_Letter")
                     actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
-                                           s["answer_match_min"] / 100, resume.exists(), resume, cover_file)
+                                           s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
+                                           cover_done=cover_name in attached)
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
                     for a in actions:
