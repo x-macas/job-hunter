@@ -71,7 +71,8 @@ PROFILE_RULES = [
     (r"relocat", "relocate"),
     (r"graduation\s*(year|date)|year\s*of\s*(passing|graduation)|passing\s*year", "grad_year"),
     (r"\bc?gpa\b|\bcgpa\b", "cgpa"),
-    (r"college|university|school\s*name|institut", "college"),
+    (r"(university|college|school|education)\s*(region|country|location)", "country"),
+    (r"college|university|school\s*name|institut|place\s*of\s*(education|study)", "college"),
     (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
     (r"degree|qualification|^\s*education\s*\*?\s*$|highest\s+education", "degree"),
     (r"current\s*(company|employer|organi[sz]ation)", "current_company"),
@@ -84,7 +85,7 @@ PROFILE_RULES = [
 # Inside a "Work Experience 2" block: (pattern, part of job 2). First match wins.
 JOB_RULES = [
     (r"description|responsibilit|what\s+you\s+did|summary|duties", "desc"),
-    (r"currently\s+work|current(ly)?\s+(job|role|employ)|still\s+work|i\s+work\s+here", "current"),
+    (r"currently\s+work|current(ly)?\s+(job|role|employ|position)|still\s+work|i\s+work\s+here", "current"),
     (r"title|position|designation|role\b", "title"),
     (r"company|employer|organi[sz]ation", "company"),
     (r"location|city|place", "location"),
@@ -93,7 +94,7 @@ JOB_RULES = [
 ]
 # Inside an "Education 1" block.
 EDU_RULES = [
-    (r"school|university|college|institut", "college"),
+    (r"school|university|college|institut|place\s*of\s*(education|study)", "college"),
     (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
     (r"degree|qualification", "degree"),
     (r"gpa|grade|overall\s*result|percentage|score|marks", "cgpa"),
@@ -242,7 +243,19 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
 
 
 SKIP = object()   # a box left alone on purpose (not a question we failed to answer)
-HEARD = re.compile(r"how\s+did\s+you\s+(hear|find|learn|come\s+across)|where\s+did\s+you\s+(hear|find|see)|\bsource\b", re.I)
+HEARD = re.compile(r"how\s+did\s+you\s+(hear|find|learn|come\s+across)|how\s+you\s+(heard|found|learned|came)|"
+                   r"where\s+did\s+you\s+(hear|find|see)|\bsource\b", re.I)
+HEARD_ALTS = ["Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website", "Careers Website",
+              "Company Careers Website", "Website"]
+# Language level boxes ("Written level", "Spoken level"): your answer, else the highest-sounding choice.
+LEVEL = re.compile(r"\b(written|spoken|reading|speaking|writing|oral|language)\b.{0,20}\b(level|proficiency)\b", re.I)
+LEVEL_ALTS = ["Fluent", "Native", "Advanced", "Proficient", "Expert", "Excellent", "Full professional proficiency"]
+# Some forms (Avature) have one Experience and one Education block without numbers. A box named
+# just "Company" or "Position title" starts the job block, "Degree" or "Place of education" the education block.
+LOOSE_JOB = re.compile(r"^\s*(company|employer|position(\s*title)?|job\s*title)\s*[*✱]?\s*$", re.I)
+LOOSE_EDU = re.compile(r"^\s*(degree|place\s*of\s*(education|study)|school|university|college|institution)\s*[*✱]?\s*$",
+                       re.I)
+LOOSE_PART = re.compile(r"^\s*(start|end|from|to)(\s*date)?\s*[*✱]?\s*$|^\s*is\s+current\s+(position|job|role)", re.I)
 NOT_LISTED = ["Other", "Others", "Not Listed", "Other - Not Listed", "Other (Not Listed)"]
 
 
@@ -318,6 +331,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                            and not SPECIFIC_FILE.search(f.get("label") or "")
                            and not (len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known)),
                           None)
+    block = ""          # the unnumbered Experience / Education block we're in (see LOOSE_JOB)
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]
         kind = f.get("kind", "text")
@@ -339,7 +353,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if kind == "checkbox" and CONSENT.search(label):
             left.append(label)
             continue
-        if kind == "listbutton" and not PLACEHOLDER.match(f.get("current") or ""):
+        if kind in ("listbutton", "select2") and not PLACEHOLDER.match(f.get("current") or ""):
             continue                                  # a choice is already made: leave it
         if f.get("prompt") and (f.get("current") or "").strip() and not re.search(r"\bskills?\b", label, re.I):
             continue                                  # a Workday prompt that already has a pick
@@ -348,7 +362,14 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         value, source, alts, rule, key = None, None, None, None, None
         if kind == "textarea" and COVER.search(label):
             value, source = (cover_note or None), "cover note"
-        sec = SECTION.search(f.get("section") or "")
+        if not (f.get("section") or "").strip():
+            if LOOSE_JOB.search(label):
+                block = "Work Experience 1"
+            elif LOOSE_EDU.search(label):
+                block = "Education 1"
+        sec = SECTION.search(f.get("section") or "") or (
+            SECTION.search(block) if block and (LOOSE_JOB.search(label) or LOOSE_EDU.search(label)
+                                                or LOOSE_PART.search(label)) else None)
         got = None
         if value is None and sec:
             got = _section_value(sec, label, prof, pv)
@@ -379,14 +400,20 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             # A box we know (like "Address line 1") only takes a saved answer to the same kind of question.
             if row is not None and (rule is None or re.search(rule, row["question"], re.I)):
                 value, source = answer_bank.fill(row["answer"], company, role), f"answer #{row['id']}"
+        if value is None and kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
+            value, source = HEARD_ALTS[0], "usual answer"
         if value is None:
-            if f.get("required") or kind in ("textarea", "select", "radio", "listbutton"):
+            if f.get("required") or kind in ("textarea", "select", "radio", "listbutton", "select2"):
                 unanswered.append(label)
             continue
         if key == "college":
             alts = _school_names(pv)
-        if kind in ("select", "radio", "listbutton", "combobox") and HEARD.search(label):
-            alts = [value, "Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website"]
+        if kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
+            alts = [value] + HEARD_ALTS
+        if kind in ("select", "radio", "listbutton", "combobox", "select2") and LEVEL.search(label):
+            alts = [value] + LEVEL_ALTS
+        if key == "country" and re.search(r"region", label, re.I):
+            alts = [value, "Asia", "Asia Pacific", "Asia-Pacific", "APAC", "South Asia"]
         if f.get("itype") == "number" and isinstance(value, str) and not re.fullmatch(r"\s*\d[\d,]*(\.\d+)?\s*", value):
             unanswered.append(f"{label} (this box takes only a number)")
             continue
@@ -399,7 +426,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             actions.append({"id": f["id"], "kind": "skills", "value": value, "alts": skills, "from": source,
                             "label": label, "prompt": bool(f.get("prompt"))})
             continue
-        if kind in ("combobox", "listbutton"):     # the choices only show up after a click
+        if kind in ("combobox", "listbutton", "select2"):     # the choices only show up after a click
             actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
                             "prompt": bool(f.get("prompt")), "key": key})
             continue
@@ -465,7 +492,8 @@ READ_FIELDS_JS = r"""
     if ((!t || WEAK.test(t)) && ph && !/^[x0-9\s\-()+./]*$/i.test(ph)) t = ph;
     if (!t || WEAK.test(t)) t = (t + ' ' + (el.id || el.getAttribute('name') || '').replace(/[_-]+/g, ' ')).trim();
     if (DATE.test(t)) { const g = groupLabel(el); if (g) t = g + ' ' + t; }   // "Month" -> "From Month"
-    return t;
+    // Screen-reader text after the question ("Place of education Select an option") is not part of it
+    return t.replace(/\s*select an option\s*$/i, '').trim();
   };
   // A date split into Month / Year boxes: the label of the whole date ("From", "To").
   const DATE = /^(month|year|day|mm|yyyy|dd)\s*[*✱]?$/i;
@@ -560,6 +588,23 @@ READ_FIELDS_JS = r"""
     const prompt = auto === 'searchBox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
     const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
     const date = el.getAttribute('role') === 'spinbutton' || /dateSection/i.test(auto);
+    // A Select2 drop-down (Avature and others): the real list is hidden behind a box you click, and
+    // its choices load only after it opens. We click that box, so it gets our mark instead.
+    const s2box = el.tagName === 'SELECT' && el.classList.contains('select2-hidden-accessible') &&
+                  !el.multiple && ![...el.options].some(o => text(o)) && el.nextElementSibling &&
+                  el.nextElementSibling.querySelector('.select2-selection');
+    if (s2box) {
+      el.removeAttribute('data-jh');
+      s2box.setAttribute('data-jh', id);
+      s2box.setAttribute('data-jh-seen', '1');
+      const label = labelOf(el);
+      const shown = text(s2box.querySelector('.select2-selection__rendered'));
+      out.push({id, kind: 'select2', label, options: [], section: sectionOf(el), prompt: false, auto: '', role: 'select2',
+                required: el.required || /[*✱]\s*$/.test(label) || !!el.closest('.isRequired'),
+                current: s2box.querySelector('.select2-selection__placeholder') ? '' : shown,
+                itype: '', uxi: '', around: ''});
+      continue;
+    }
     const kind = type === 'listbutton' ? 'listbutton' : el.tagName === 'SELECT' ? 'select' :
                  el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' :
                  combo ? 'combobox' : date ? 'date' : 'text');
@@ -596,7 +641,10 @@ PICK_JS = r"""
     out.push({id, text: t});
   };
   document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]')
-    .forEach(el => add(el, el.getAttribute('data-automation-label') || ''));
+    .forEach(el => { if (!el.matches('.select2-results__message, .loading-results')) add(el, el.getAttribute('data-automation-label') || ''); });
+  // Select2 lists ("Searching...", "No results found" and group headings are not choices)
+  document.querySelectorAll('.select2-container--open .select2-results__option')
+    .forEach(el => { if (!el.matches('.select2-results__message, .loading-results, [role="group"], [aria-disabled="true"]')) add(el); });
   document.querySelectorAll('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
     const row = cb.closest('[role="option"], li, [data-automation-label]') || (cb.parentElement && cb.parentElement.parentElement);
     if (row && [...seen].some(x => x.contains(cb))) return;     // its row is already a choice
@@ -871,13 +919,45 @@ def _listbutton(frame, box, alts: list[str], picker=None) -> bool:
     return False
 
 
+def _select2(frame, box, alts: list[str], search: list[str], picker=None) -> bool:
+    """A Select2 drop-down: open it and click a matching choice. Long lists load by search,
+    so if nothing matches, type each answer into its search box and look again."""
+    frame.evaluate(NO_SUBMIT_JS)
+    box.evaluate("e => e.scrollIntoView({block: 'center'})")   # away from sticky headers
+    try:
+        box.click(timeout=2000)
+    except Exception:          # a cookie banner or header still covers it: open it with the keyboard
+        box.focus(timeout=2000)
+        box.press("Space")
+    if _choose(frame, alts, wait_ms=2000, picker=picker):
+        return True
+    field = frame.locator(".select2-container--open .select2-search__field").first
+    if field.count():
+        for value in search:
+            field.fill(value[:60], timeout=2000)
+            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker):
+                return True
+        field.fill("", timeout=2000)
+    frame.page.keyboard.press("Escape")
+    return False
+
+
+def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
+    """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
+    if a["kind"] == "combobox":
+        return _combobox(frame, box, search, enter_ok=bool(a.get("prompt")), picker=picker)
+    if a["kind"] == "select2":
+        return _select2(frame, box, alts, search, picker=picker)
+    return _listbutton(frame, box, alts, picker=picker)
+
+
 def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, list[str]]:
     """Returns (boxes filled, questions that couldn't be filled after all)."""
     by_id = {f["id"]: f for f in fields}
     done, missed = 0, []
     for a in actions:
         try:
-            if a["kind"] in ("combobox", "listbutton"):
+            if a["kind"] in ("combobox", "listbutton", "select2"):
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 alts = a.get("alts") or [a["value"]]
                 if a.get("key") == "college":
@@ -886,14 +966,11 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     names = alts
                     picker = lambda texts, ns=names: pick_school(ns, texts)
                     terms = names + _school_search_words(names)
-                    ok = (_combobox(frame, box, terms, enter_ok=bool(a.get("prompt")), picker=picker)
-                          if a["kind"] == "combobox" else _listbutton(frame, box, names, picker=picker))
+                    ok = _open_and_pick(frame, a, box, names, terms, picker)
                     if not ok:                               # not in their list: pick "Other" / "Not Listed"
-                        ok = (_combobox(frame, box, NOT_LISTED, enter_ok=bool(a.get("prompt")))
-                              if a["kind"] == "combobox" else _listbutton(frame, box, NOT_LISTED))
+                        ok = _open_and_pick(frame, a, box, NOT_LISTED, NOT_LISTED)
                 else:
-                    ok = (_combobox(frame, box, alts, enter_ok=bool(a.get("prompt")))
-                          if a["kind"] == "combobox" else _listbutton(frame, box, alts))
+                    ok = _open_and_pick(frame, a, box, alts, alts)
                 if ok:
                     done += 1
                 else:
