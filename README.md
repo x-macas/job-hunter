@@ -143,7 +143,10 @@ It never presses Next or Submit. The aim is every box filled; I read them and re
 6. **Lists are checked.** A skill or a choice counts only when the site really shows it as picked (Workday
    shows a pill); if the site doesn't keep a pick, the Apply page says so. Field of Study picks my exact
    field, or else the closest one with my main subject ("Electronics Engineering"), marked on the Apply page.
-   A wide word alone ("Engineering") never picks anything.
+   A wide word alone ("Engineering") never picks anything. Some skill boxes (Mastercard's) turn a '+' into
+   a space, so "C++ STL" would be saved as "C STL": there, a skill with a '+' only goes in under its real
+   name from their list, or by another name of the same skill ("Standard Template Library"), else it's
+   left out and the Apply page says why.
 
 The Apply page warns when the Profile is missing something forms always ask for (like Address line 1 or
 PIN code); nothing can guess those.

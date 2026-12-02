@@ -1,6 +1,8 @@
 """Workday's lists as they really behave (Mastercard, 2 Dec): wide rows where only the words or the tick
 box take a click, the open list drawn in a layer at the end of the page, a pill for every pick, "No Items."
-when a search finds nothing, a search that reads '+' as a space, and blocks its resume reader filled."""
+when a search finds nothing, and blocks its resume reader filled. Mastercard's skills box also reads '+' as
+a space, both when searching ('C++' finds 'C') and when it saves a skill that isn't in its list ('C++ STL'
+became 'C STL'), and a skill that isn't in its list comes back, after a few seconds, to add as your own."""
 import importlib.util
 from pathlib import Path
 
@@ -34,7 +36,7 @@ LISTS_PAGE = """<!doctype html><html><head><style>
 const LISTS = {
   fos: ['Accountancy', 'Accounting', 'Aerospace Engineering', 'Agriculture', 'Computer Science',
         'Electrical and Electronics Engineering', 'Electronics Engineering', 'Mechanical Engineering'],
-  sk: ['C', 'C#', 'C++', 'Java', 'JavaScript', 'Python', 'SQL', 'React', 'Node.js'],
+  sk: ['C', 'C#', 'Java', 'JavaScript', 'Python', 'SQL', 'React', 'Node.js'],     // no C++, like Mastercard
 };
 const MULTI = {fos: false, sk: true};
 let layer = null;          // the open list: Workday draws it in a layer at the end of the page
@@ -69,16 +71,21 @@ const show = (id, items) => {
   });
   inner.appendChild(list); layer.appendChild(inner); document.body.appendChild(layer);
 };
-// Like a web address, the search reads '+' as a space ('C++' finds 'C'); '%2B' comes through as '+'
-const query = v => decodeURIComponent(v.replace(/\\+/g, ' ')).trim().toLowerCase();
+// Like a web address, the search reads '+' as a space: 'C++' finds 'C', 'C++ STL' comes back as 'C   STL'
+const mangle = v => v.replace(/\\+/g, ' ');
 for (const id of ['fos', 'sk']) {
   const box = document.getElementById(id);
   box.addEventListener('click', () => { if (id === 'fos' && !layer) { show(id, LISTS[id].slice(0, 4)); layer.dataset.az = '1'; } });
   box.addEventListener('keydown', e => {
     if (e.key !== 'Enter') return;
     if (layer && layer.dataset.az) return;      // with the A-to-Z list open, Enter doesn't search (Mastercard)
-    const q = query(box.value), words = q.split(/\\s+/).filter(Boolean);
-    show(id, LISTS[id].filter(o => id === 'sk' ? o.toLowerCase() === q : words.every(w => o.toLowerCase().includes(w))));
+    const typed = mangle(box.value).trim(), q = typed.toLowerCase(), words = q.split(/\\s+/).filter(Boolean);
+    if (id === 'fos') { show(id, LISTS.fos.filter(o => words.every(w => o.toLowerCase().includes(w)))); return; }
+    const hits = LISTS.sk.filter(o => o.toLowerCase() === q);
+    if (hits.length) { show(id, hits); return; }
+    // not in their list: what you typed (as the site read it) comes back to add as your own, a bit later
+    close();
+    setTimeout(() => show(id, [typed]), q === 'netlify' ? 4000 : 300);
   });
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); }, true);
@@ -90,7 +97,7 @@ def test_workday_lists_take_real_picks(tmp_path):
     from playwright.sync_api import sync_playwright
     f = tmp_path / "lists.html"
     f.write_text(LISTS_PAGE)
-    prof = PROFILE | {"form_skills": "C++, Java, Python, Go"}
+    prof = PROFILE | {"form_skills": "C++, C++ STL, Java, Python, Netlify"}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page()
@@ -111,14 +118,19 @@ def test_workday_lists_take_real_picks(tmp_path):
         # not in their list: the closest one with your main subject, never "Aerospace Engineering"
         assert pills("fos") == ["Electronics Engineering"] and fos.get("approx")
         assert formfill._typed_entry(fos, {})["from"].endswith("(the closest choice in their list)")
-        # skills: each one really added (a pill), 'C++' found even though the search reads '+' as a space
-        assert pills("sk") == ["C++", "Java", "Python"]
-        assert missed == ["Type to Add Skills (not in their list: Go)"]
+        # skills: each one really added (a pill). Never a broken 'C STL' or a 'C' for 'C++': C++ STL goes in
+        # by its other name, C++ is left out (this site would save it wrong), and a skill that isn't in
+        # their list goes in as your own, even when it takes a few seconds to show up.
+        assert pills("sk") == ["Standard Template Library", "Java", "Python", "Netlify"]
+        assert missed == ["Type to Add Skills (this site's skill box turns '+' into a space, so C++ would be "
+                          "saved wrong: left out, it's on your resume)"]
+        sk = next(a for a in actions if a["kind"] == "skills")
+        assert sk["picked"] == "C++ STL (as Standard Template Library), Java, Python, Netlify"
         assert page.locator(".pop").count() == 0                     # no list left open
         # a skill already added is never clicked again (that would take it off)
-        box = page.locator(f'[data-jh="{next(a for a in actions if a["kind"] == "skills")["id"]}"]')
+        box = page.locator(f'[data-jh="{sk["id"]}"]')
         added, not_found = formfill._add_skills(frame, box, ["Java"], True)
-        assert added == ["Java"] and pills("sk") == ["C++", "Java", "Python"]
+        assert added == ["Java"] and pills("sk") == ["Standard Template Library", "Java", "Python", "Netlify"]
         assert page.title() != "SUBMITTED"
         browser.close()
 
@@ -194,6 +206,39 @@ def test_a_group_of_choices_is_opened_for_the_real_choice(tmp_path):
                                      "e => e.getAttribute('data-automation-label')") == "Career Site - Workday"
         assert page.title() != "SUBMITTED"
         browser.close()
+
+
+QUESTIONS_PAGE = """<!doctype html><html><body><form>
+<div data-automation-id="formField-a1"><label>Are you legally authorized to work in India?</label>
+ <div><button type="button" aria-haspopup="listbox" aria-label="Select One Required" id="q1">Select One</button></div></div>
+<div data-automation-id="formField-b2"><label>Will you now or in future need sponsorship?</label>
+ <div><button type="button" aria-haspopup="listbox" aria-label="Will you now or in future need sponsorship? Select One Required"
+   id="q2">Select One</button></div></div>
+</form></body></html>"""
+
+
+@browser_needed
+def test_question_names_not_select_one_required(tmp_path):
+    from playwright.sync_api import sync_playwright
+    f = tmp_path / "questions.html"
+    f.write_text(QUESTIONS_PAGE)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(f.as_uri())
+        got = [(x["label"], x["required"]) for x in page.evaluate(formfill.READ_FIELDS_JS, "jh1x")]
+        assert got == [("Are you legally authorized to work in India?", True),
+                       ("Will you now or in future need sponsorship?*", True)]
+        browser.close()
+
+
+def test_skills_with_a_plus_only_their_real_names():
+    p, names = formfill.pick_skill, formfill._skill_names
+    assert p("C++ STL", ["C STL", "C"], names("C++ STL")) is None             # what such a site turns it into
+    assert p("C++", ["C", "CPP", "Programming Language"], names("C++")) is None
+    assert p("C++", ["C (Programming Language)", "C++ (Programming Language)"], names("C++")) == "C++ (Programming Language)"
+    assert p("C++ STL", ["Standard Template Library (STL)"], names("C++ STL")) == "Standard Template Library (STL)"
+    assert "%2B" not in " ".join(formfill._skill_terms("C++")) and "CPP" in formfill._skill_terms("C++")
 
 
 def test_field_of_study_never_another_subject():

@@ -368,7 +368,10 @@ for (const id of ['sch', 'sk']) document.getElementById(id).addEventListener('ke
   const hits = all.filter(o => o.toLowerCase().includes(q));
   (hits.length ? hits : ['No Items.']).forEach(o => { const d = document.createElement('div');
     d.setAttribute('data-automation-id', 'promptOption'); d.textContent = o;
-    d.onclick = () => { e.target.dataset.picked = (e.target.dataset.picked || '') + o + ';'; box.remove(); }; box.appendChild(d); });
+    d.onclick = () => { e.target.dataset.picked = (e.target.dataset.picked || '') + o + ';'; box.remove();
+      if (id === 'sk') document.querySelector('[data-automation-id=selectedItemList]')
+        .insertAdjacentHTML('beforeend', `<li role="option">${o}</li>`); };      // a pill, like Workday
+    box.appendChild(d); });
   document.body.appendChild(box); });
 </script></body></html>""")
     prof = {"college": "National Institute of Technology, Raipur", "form_skills": "C++, C++ STL"}

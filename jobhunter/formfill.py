@@ -852,7 +852,8 @@ READ_FIELDS_JS = r"""
   };
   const PH = /^\s*(select(\s+(one|an?\s+option))?|choose(\s+(one|an?\s+option))?|please\s+select|--+|\.\.\.)?\s*\.{0,3}\s*$/i;
   const isPH = t => !t || PH.test(t) || /^[\s\-–—]*(select|choose|please\s+(select|choose)|pick)\b.{0,30}$/i.test(t);
-  const WEAK = /^(attach|upload|browse|choose( a)? file|select|select\.\.\.|type your response|start typing\.*)?\s*[*✱]?$/i;
+  // Words that aren't a question: a button's own hint ("Select One Required" on Workday's questions)
+  const WEAK = /^(attach|upload|browse|choose( a)? file|select|select\.\.\.|select one|select an option|choose one|type your response|start typing\.*)?\s*(required)?\s*[*✱]?$/i;
   // The question text for a box: its own label first, else the nearest container's label.
   // Climb only while the container holds no other box, so we never borrow another question's label.
   const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"], [role=combobox], ' +
@@ -891,8 +892,10 @@ READ_FIELDS_JS = r"""
     if ((!t || WEAK.test(t)) && ph && !/^[x0-9\s\-()+./]*$/i.test(ph)) t = ph;
     if (!t || WEAK.test(t)) t = (t + ' ' + (el.id || el.getAttribute('name') || '').replace(/[_-]+/g, ' ')).trim();
     if (DATE.test(t)) { const g = groupLabel(el); if (g) t = g + ' ' + t; }   // "Month" -> "From Month"
-    // Screen-reader text after the question ("Place of education Select an option") is not part of it
-    return t.replace(/\s*select an option\s*$/i, '').trim();
+    // Screen-reader text after the question ("Place of education Select an option", "Do you...? Select One
+    // Required") is not part of it; "Required" stays as a star
+    return t.replace(/\s*select an option\s*$/i, '')
+            .replace(/\s+select one(\s+required)?\s*$/i, m => /required/i.test(m) ? '*' : '').trim();
   };
   // A date split into Month / Year boxes: the label of the whole date ("From", "To").
   const DATE = /^(month|year|day|mm|yyyy|dd)\s*[*✱]?$/i;
@@ -1096,7 +1099,8 @@ READ_FIELDS_JS = r"""
                    kind === 'listbutton' ? !isPH(shown) : kind === 'rich' ? shown !== '' :
                    ((el.value || '').trim() !== '' || picks !== '');
     out.push({id, kind, label, step,
-              required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
+              required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label) ||
+                        /\brequired\s*$/i.test(el.getAttribute('aria-label') || ''),
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
               current: kind === 'listbutton' ? shown : prompt ? picks : '', filled, section: sectionOf(el), prompt,
               // what's in the box now (used only in memory, to compare with your Profile; never saved)
@@ -1288,12 +1292,14 @@ def _box_picks(frame, box) -> dict | None:
 
 def _took(frame, opt_id: str, pick: str, before: dict | None, verify) -> bool:
     """Did the click on a choice really take? A pill with its name showed up, its row is ticked, the
-    button shows it, or (on a simple list) the list closed. On Workday only a pill or a tick counts."""
+    button shows it, or (on a simple list) the list closed. On Workday only a pill or a tick counts,
+    and for a name with '+' or '#' only a pill with exactly that name (some sites save 'C++' as 'C')."""
     try:
         state = frame.evaluate(OPT_STATE_JS, opt_id)
     except Exception:
         state = "gone"
-    if state == "on":
+    special = bool(re.search(r"[+#]", pick))
+    if state == "on" and not special:
         return True
     after = verify() if verify else None
     if before is not None and after is not None:
@@ -1306,7 +1312,7 @@ def _took(frame, opt_id: str, pick: str, before: dict | None, verify) -> bool:
             return False                          # Workday shows a pill for every real pick
         if before["own"] and is_placeholder(before["own"]) and is_placeholder(after["own"]):
             return False                          # the drop-down still says "Select One": nothing went in
-    return state == "gone"
+    return state in ("gone", "on")
 
 
 def _took_soon(frame, opt_id: str, pick: str, before, verify, wait_ms: int = 1200) -> bool:
@@ -1325,17 +1331,21 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
     tick box, then try a full press. Stops as soon as it took, because a second click could undo a pick.
     None: the choice was a group that opened its own list (look again for the real choice there)."""
     before = verify() if verify else None
+    LAST_FAIL[0] = ""
     frame.locator(f'[data-jh-opt="{cand["id"]}"]').first.click(timeout=3000)
     if verify is None:
         return True
     if _took_soon(frame, cand["id"], pick, before, verify):
         return True
     try:
-        gone = frame.evaluate(OPT_STATE_JS, cand["id"]) == "gone"
+        state = frame.evaluate(OPT_STATE_JS, cand["id"])
     except Exception:
-        gone = True
-    if gone and before is not None and before.get("workday"):
+        state = "gone"
+    if state == "gone" and before is not None and before.get("workday"):
         return None                  # a group ("Job Board >") opened its own list, or the list closed
+    if state == "on":
+        LAST_FAIL[0] = "changed"     # picked, but its pill shows another name: another click would undo it
+        return False
     tick = frame.locator(f'[data-jh-optbox="{cand["id"]}"]').first
     if tick.count():
         try:
@@ -1349,10 +1359,12 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
     return _took_soon(frame, cand["id"], pick, before, verify)
 
 
-def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None) -> bool:
+def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, wait_empty_ms: int = 0,
+            stale=frozenset()) -> bool:
     """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
-    choices to show up (search results can be slow). With verify (what the box shows as chosen),
-    a click only counts when the site really took it. Returns True if a choice went in."""
+    choices to show up (search results can be slow), or up to wait_empty_ms while nothing new has shown
+    up at all (stale: the choices the last search left on the page). With verify (what the box shows as
+    chosen), a click only counts when the site really took it. Returns True if a choice went in."""
     waited = 0
     while True:
         cands = _choices(frame)
@@ -1377,9 +1389,10 @@ def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None) 
                 except Exception:
                     shape = ""
                 NO_MATCH.append({"wanted": alts[:4], "choices": [pick], "not_kept": shape})
-                LAST_FAIL[0], LAST_SEEN[0] = "not kept", len(texts)
+                LAST_FAIL[0], LAST_SEEN[0] = LAST_FAIL[0] or "not kept", len(texts)
                 return False
-        if waited >= wait_ms or (LAST_NONE[0] and waited >= 2000):
+        nothing_new = not (set(texts) - set(stale)) and not LAST_NONE[0]
+        if waited >= (max(wait_ms, wait_empty_ms) if nothing_new else wait_ms) or (LAST_NONE[0] and waited >= 2000):
             NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
             LAST_FAIL[0], LAST_SEEN[0] = "not found", len(texts)
             return False
@@ -1474,7 +1487,8 @@ def _skill_key(text: str) -> str:
 
 
 def pick_skill(skill: str, options: list[str], terms: list[str] | None = None) -> str | None:
-    """The option that really is this skill, or None. Never a look-alike."""
+    """The option that really is this skill (terms: its other names, see _skill_names), or None.
+    Never a look-alike, and never 'C STL' for 'C++ STL'."""
     want = _norm(skill)
     for o in options:
         if _norm(o) == want:
@@ -1515,24 +1529,42 @@ def pick_school(names: list[str], options: list[str]) -> str | None:
     return None
 
 
-def _skill_terms(skill: str) -> list[str]:
-    """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words).
-    Some sites' search turns '+' into a space ('C++' finds 'C'), so 'C++' is also searched as 'C%2B%2B'
-    (which such a site reads as 'C++'); only the real 'C++' is ever picked from what comes back."""
+# Some sites' skill search turns '+' into a space, both when searching ('C++' finds 'C') and when saving
+# a skill that isn't in their list ('C++ STL' is saved as 'C STL'). So for these skills the filler also
+# searches other names without a '+', and from those it only ever takes a real list entry for the skill
+# (like 'C++ (Programming Language)'), or a name below that is the same skill.
+SKILL_SEARCH_ALSO = {"c++": ["CPP", "Programming Language"], "c++ stl": ["Standard Template Library", "STL"]}
+SAME_SKILL = {"c++ stl": ["Standard Template Library", "STL", "C++ Standard Template Library"]}   # the same skill
+
+
+def _skill_simpler(skill: str) -> str:
     simpler = re.sub(r"\.?js$", "", skill.strip(), flags=re.I).strip()
     if simpler == skill.strip() and len(skill.split()) > 2:
         simpler = " ".join(skill.split()[:2])
-    terms = [skill] + ([simpler] if simpler and simpler != skill.strip() else [])
-    if "+" in skill:
-        terms.append(skill.strip().replace("+", "%2B"))
-    return terms
+    return simpler if simpler and simpler != skill.strip() else ""
 
 
-def _add_skills(frame, box, skills: list[str], enter_ok: bool,
-                box_id: str | None = None, refused: list | None = None) -> tuple[list[str], list[str]]:
+def _skill_terms(skill: str) -> list[str]:
+    """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words),
+    then the other names in SKILL_SEARCH_ALSO."""
+    terms = [skill] + ([_skill_simpler(skill)] if _skill_simpler(skill) else [])
+    return list(dict.fromkeys(terms + SKILL_SEARCH_ALSO.get(_norm(skill), [])))
+
+
+def _skill_names(skill: str) -> list[str]:
+    """The names that count as this skill when picking: the skill, its simpler name, and SAME_SKILL."""
+    names = [skill] + ([_skill_simpler(skill)] if _skill_simpler(skill) else [])
+    return list(dict.fromkeys(names + SAME_SKILL.get(_norm(skill), [])))
+
+
+def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | None = None,
+                refused: list | None = None, picked: list | None = None,
+                broken: list | None = None) -> tuple[list[str], list[str]]:
     """Workday's skills box: type a skill, (Enter,) pick it from the list; one by one. A skill counts as
     added only when its pill really shows up next to the box. Skills their list has but the site didn't
-    keep go into 'refused' (when a list is given) instead of the not-found list."""
+    keep (or changed when saving) go into 'refused' (when a list is given) instead of the not-found list.
+    'picked' (when given) gets what really went in: 'C++ STL (as Standard Template Library)'.
+    'broken' (when given) gets the skills whose '+' or '#' the site's search dropped ('C++' came back as 'C')."""
     added, not_found = [], []
     verify = lambda: _box_picks(frame, box)
     _close_lists(frame)
@@ -1546,22 +1578,32 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool,
         for attempt in (1, 2):                     # a second go only if the box was drawn again mid-way
             try:
                 for term in _skill_terms(skill):
+                    stale = {c["text"] for c in _choices(frame)}    # the last search's list, still showing
                     field.fill(term[:60], timeout=3000)
                     frame.wait_for_timeout(500)
                     if enter_ok:
                         frame.evaluate(NO_SUBMIT_JS)
                         field.press("Enter")
+                    # A skill that isn't in their list can take a few seconds to show up (to add as your own)
                     if _choose(frame, [skill], wait_ms=3000 if enter_ok else 0, verify=verify,
-                               picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_terms(sk))):
+                               wait_empty_ms=6000 if enter_ok else 0, stale=stale,
+                               picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_names(sk))):
                         ok = True
+                        if picked is not None:
+                            picked.append(skill if _norm(LAST_PICK[0]) == _norm(skill)
+                                          else f"{skill} (as {LAST_PICK[0]})")
                         break
                     why = why or LAST_FAIL[0]
+                    seen = NO_MATCH[-1]["choices"] if NO_MATCH else []
+                    if broken is not None and re.search(r"[+#]", term) and skill not in broken and any(
+                            _norm(o) == _norm(re.sub(r"[+#]", " ", term)) for o in seen):
+                        broken.append(skill)               # the site read 'C++' as 'C': its search drops the '+'
                 break
             except Exception:
                 field = _typing_target(frame, box, box_id)
         if ok:
             added.append(skill)
-        elif why == "not kept" and refused is not None:
+        elif why in ("not kept", "changed") and refused is not None:
             refused.append(skill)
         else:
             not_found.append(skill)
@@ -1908,18 +1950,24 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     missed.append(a["label"])
                 continue
             if a["kind"] == "skills":
-                refused = []
+                refused, picked, broken = [], [], []
                 added, not_found = _add_skills(frame, frame.locator(f'[data-jh="{a["id"]}"]'), a["alts"],
-                                               enter_ok=bool(a.get("prompt")), box_id=a["id"], refused=refused)
-                a["picked"] = ", ".join(added)              # only the skills that really went in
+                                               enter_ok=bool(a.get("prompt")), box_id=a["id"], refused=refused,
+                                               picked=picked, broken=broken)
+                a["picked"] = ", ".join(picked)             # only the skills that really went in
                 done += 1 if added else 0
                 if not added:
                     missed.append(a["label"])
                 if refused:
-                    missed.append(f"{a['label']} (the site didn't keep these picks, add them yourself: "
+                    missed.append(f"{a['label']} (the site didn't keep these as they are, check them: "
                                   f"{', '.join(refused[:8])})")
-                if not_found:
-                    missed.append(f"{a['label']} (not in their list: {', '.join(not_found[:8])})")
+                cant = [s for s in not_found if s in broken]
+                if cant:
+                    missed.append(f"{a['label']} (this site's skill box turns '+' into a space, so "
+                                  f"{', '.join(cant)} would be saved wrong: left out, it's on your resume)")
+                if [s for s in not_found if s not in cant]:
+                    missed.append(f"{a['label']} (not in their list: "
+                                  f"{', '.join([s for s in not_found if s not in cant][:8])})")
                 continue
             if a["kind"] == "radio":
                 idx = by_id[a["id"]]["options"].index(a["value"])
