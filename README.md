@@ -114,6 +114,20 @@ adds a LaTeX command the resume doesn't already use (so nothing that reads or wr
 I tick the edits I want; it's compiled with shell escape OFF and file access limited to its own folder.
 Emails and the form filler then use that PDF for that job. Needs LaTeX: `sudo dnf install texlive-scheme-medium`.
 
+## Filling application forms
+
+**Fill for me** on a job's Apply page opens the form in a separate browser window (its own empty profile,
+no saved logins). It keeps watching that window, so after I press Next, the next page gets filled too.
+It never presses Next or Submit.
+
+1. **Rules and my saved answers** fill what they know: Profile details, past jobs, college, skills, resume
+   and cover letter uploads, and drop-downs of many kinds (Workday, Select2/Avature, plain lists).
+2. **Claude** gets the boxes still empty once the page stops changing, in one call (Settings can turn this
+   off or change the model). It has no tools: it only returns answers. Our code checks each one: a drop-down
+   answer must be one of the real choices (the filler opens the list to read them), number boxes take only
+   numbers. Passwords, captchas, robot-trap boxes, consent ticks, ID numbers, date of birth and bank details
+   are never sent to it. Boxes Claude filled get a yellow outline; the Apply page lists them.
+
 ## Backups
 
 Once a day the website saves one `.tar.gz` in `~/job-hunter-backups` (Settings), on this laptop only:

@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from . import answers as answer_bank
+from . import ai, formai
 from .config import DATA_DIR, PROJECT_DIR, RESUME_PATH, write_private_file
 
 PROFILE_DIR = DATA_DIR / "browser-profile"
@@ -103,8 +104,10 @@ EDU_RULES = [
 ]
 SECTION = re.compile(r"(work\s*experience|employment(\s*history)?|experience|education)\D{0,3}(\d+)", re.I)
 DATE_PART = re.compile(r"\b(month|year|mm|yyyy)\b", re.I)
-PLACEHOLDER = re.compile(r"^\s*(select(\s+one)?|choose(\s+one)?|please\s+select|--+|\.\.\.)?\s*\.{0,3}\s*$", re.I)
-NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature", re.I)
+PLACEHOLDER = re.compile(r"^\s*(select(\s+(one|an?\s+option))?|choose(\s+(one|an?\s+option))?|please\s+select|--+|\.\.\.)?"
+                         r"\s*\.{0,3}\s*$", re.I)
+NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature|"
+                   r"robots?\s*only|not\s+for\s+humans|if\s+you.?re\s+human|honeypot|beecatcher", re.I)   # last ones: bot traps
 CONSENT = re.compile(r"\bi\s+(agree|accept|consent|confirm|acknowledge|certify)|privacy\s*policy|terms|consent", re.I)
 RESUME = re.compile(r"resume|\bcv\b|curriculum", re.I)
 COVER = re.compile(r"cover\s*letter|cover\s*note|motivation", re.I)
@@ -307,11 +310,12 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
-         cover_file=None, cover_done=False, resume_done=False) -> tuple[list[dict], list[str], list[str]]:
+         cover_file=None, cover_done=False, resume_done=False, ask=None) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
     upload box is not guessed to be the resume box.
+    ask: if a list is given, the boxes no rule or saved answer could fill are added to it (for Claude).
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
@@ -405,6 +409,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if value is None:
             if f.get("required") or kind in ("textarea", "select", "radio", "listbutton", "select2"):
                 unanswered.append(label)
+            if ask is not None and kind != "checkbox":
+                ask.append(f)
             continue
         if key == "college":
             alts = _school_names(pv)
@@ -416,6 +422,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             alts = [value, "Asia", "Asia Pacific", "Asia-Pacific", "APAC", "South Asia"]
         if f.get("itype") == "number" and isinstance(value, str) and not re.fullmatch(r"\s*\d[\d,]*(\.\d+)?\s*", value):
             unanswered.append(f"{label} (this box takes only a number)")
+            if ask is not None:
+                ask.append(f)
             continue
         alts = alts or [value]
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
@@ -434,6 +442,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
             if option is None:
                 unanswered.append(label)
+                if ask is not None and key != "college":
+                    ask.append(f)
                 continue
             value = option
         elif kind == "checkbox":
@@ -942,6 +952,58 @@ def _select2(frame, box, alts: list[str], search: list[str], picker=None) -> boo
     return False
 
 
+def _peek(frame, box, kind: str) -> list[str]:
+    """Open a drop-down only to read its choices (so Claude can pick one of them), then close it."""
+    texts = []
+    try:
+        frame.evaluate(NO_SUBMIT_JS)
+        box.evaluate("e => e.scrollIntoView({block: 'center'})")
+        try:
+            box.click(timeout=2000)
+        except Exception:
+            box.focus(timeout=2000)
+            box.press("Space")
+        frame.wait_for_timeout(1200)
+        texts = [c["text"] for c in _choices(frame)]
+    except Exception:
+        pass
+    try:
+        frame.page.keyboard.press("Escape")
+    except Exception:
+        pass
+    return [t for t in dict.fromkeys(texts) if not PLACEHOLDER.match(t)][:formai.MAX_CHOICES]
+
+
+def _still_empty(frame, f: dict) -> dict | None:
+    """The box as it is now, if it's still empty (you may have filled it while Claude was thinking).
+    Drop-downs get their real choices read first. None if it's filled or gone."""
+    box = frame.locator(f'[data-jh="{f["id"]}"]')
+    kind = f["kind"]
+    if kind == "radio":
+        return None if frame.locator(f'[data-jh^="{f["id"]}-"]:checked').count() else f
+    if not box.count():
+        return None
+    if kind in ("text", "textarea", "date", "combobox"):
+        return None if box.input_value(timeout=1000).strip() else f
+    if kind == "select":
+        now = box.evaluate("e => e.selectedIndex >= 0 ? e.options[e.selectedIndex].text : ''")
+        return f if PLACEHOLDER.match(now or "") else None
+    if kind in ("listbutton", "select2"):
+        now = box.inner_text(timeout=1000)
+        if not PLACEHOLDER.match(" ".join(now.split())):
+            return None
+        return f if f.get("options") else f | {"options": _peek(frame, box, kind)}
+    return f
+
+
+# Boxes Claude filled get a yellow outline, so you can find and check them quickly.
+MARK_JS = """ids => ids.forEach(id => document.querySelectorAll(`[data-jh="${id}"], [data-jh^="${id}-"]`).forEach(e => {
+  const t = e.type === 'radio' ? (e.closest('label') || e.parentElement) : e;
+  t.style.outline = '3px solid #f2b705'; t.style.outlineOffset = '2px';
+  t.setAttribute('title', 'Filled by Claude: please check');
+}))"""
+
+
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
     """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
     if a["kind"] == "combobox":
@@ -1075,6 +1137,8 @@ def run(job_id: int) -> str:
         resume = tailor.resume_for(job_id)
         totals = {"filled": 0, "looks": 0}
         unanswered, left, attached, not_attached, seen_boxes = [], [], [], [], []
+        # Boxes for Claude: collected while the page loads, asked once it stops changing
+        pending, asked, for_claude, ai_filled, ai_problem = {}, set(), [], [], [""]
         # How many Work Experience / Education blocks to add on Workday-style forms
         want_blocks = {"job": sum(1 for n in range(1, 4) if (prof.get(f"job{n}_title") or "").strip()),
                        "edu": 1 if (prof.get("college") or "").strip() else 0}
@@ -1083,6 +1147,7 @@ def run(job_id: int) -> str:
         def look() -> int:
             """Fill the boxes that are new since the last look. Returns how many got filled."""
             totals["looks"] += 1
+            totals["seen_now"] = 0
             got = 0
             for pg in [p for p in ctx.pages if not p.is_closed()]:
                 for frame in pg.frames:   # some forms sit inside a frame (Greenhouse on a company site)
@@ -1099,6 +1164,7 @@ def run(job_id: int) -> str:
                         continue
                     if not fields:
                         continue
+                    totals["seen_now"] += len(fields)
                     seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required",
                                                              "prompt", "uxi", "around")}
                                       | {"page": pg.url.split("?")[0][:200]} for f in fields)
@@ -1108,8 +1174,17 @@ def run(job_id: int) -> str:
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
                                            cover_done=cover_name in attached or _on_page(frame, cover_name),
                                            resume_done=resume_name in attached or _on_page(frame, resume_name)
-                                           or _lists_attached_file(fields))
+                                           or _lists_attached_file(fields), ask=for_claude)
                     n, missed = apply_actions(frame, fields, actions)
+                    # Drop-downs whose choices didn't match our answer: Claude sees the real choices next
+                    for a in actions:
+                        if a["label"] in missed and a["kind"] in ("listbutton", "select2") \
+                                and a.get("key") not in ("college", "form_skills"):
+                            for_claude.extend(f for f in fields if f["id"] == a["id"])
+                    for f in for_claude:
+                        if s["form_ai"] and formai.askable(f) and f["label"] not in asked:
+                            pending[(id(frame), f["id"])] = (frame, f)
+                    for_claude.clear()
                     got += n
                     for a in actions:
                         if a["kind"] == "file":
@@ -1129,9 +1204,47 @@ def run(job_id: int) -> str:
                                    json.dumps(seen_boxes[-400:], indent=1).encode())
             return got
 
+        def claude_round() -> int:
+            """Ask Claude about the boxes still empty on a page that has stopped changing."""
+            by_frame = {}
+            for frame, f in list(pending.values()):
+                asked.add(f["label"])
+                try:
+                    f = _still_empty(frame, f)
+                except Exception:
+                    f = None              # the page moved on
+                if f is not None:
+                    by_frame.setdefault(frame, []).append(f)
+            pending.clear()
+            boxes = [f for fs in by_frame.values() for f in fs]
+            if not boxes:
+                return 0
+            try:
+                answers = formai.ask(conn, job, s, boxes)
+            except ai.AIError as e:
+                ai_problem[0] = f" Claude couldn't help this time: {e}"
+                return 0
+            got = 0
+            for frame, fs in by_frame.items():
+                acts = [a for f in fs if f["id"] in answers
+                        and (a := formai.to_action(f, *answers[f["id"]], _pick_option))]
+                try:
+                    n, missed = apply_actions(frame, fs, acts)
+                    done = [a for a in acts if a["label"] not in missed]
+                    frame.evaluate(MARK_JS, [a["id"] for a in done])
+                except Exception:
+                    continue
+                ai_filled.extend(a["label"] for a in done)
+                got += n
+            return got
+
         def note_it() -> str:
             filled, ticks = totals["filled"], list(dict.fromkeys(left))
+            by_ai = list(dict.fromkeys(ai_filled))
             msg = (f"Filled {filled} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
+                   + (f" Claude filled {len(by_ai)} of them (yellow outline, check these): {'; '.join(by_ai[:8])}"
+                      + (" and more." if len(by_ai) > 8 else ".") if by_ai else "")
+                   + ai_problem[0]
                    + (f" Attached: {', '.join(dict.fromkeys(attached))}." if attached else "")
                    + (f" Couldn't attach {', '.join(dict.fromkeys(not_attached))}: attach it yourself."
                       if not_attached else "")
@@ -1139,7 +1252,7 @@ def run(job_id: int) -> str:
                    + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "
                       "as soon as they show up." if filled < 3 else ""))
-            cover.put(conn, job_id, "\n".join(dict.fromkeys(unanswered)), "unanswered")
+            cover.put(conn, job_id, "\n".join(u for u in dict.fromkeys(unanswered) if u not in by_ai), "unanswered")
             cover.put(conn, job_id, msg, "fill_log")
             return msg
 
@@ -1156,7 +1269,12 @@ def run(job_id: int) -> str:
                 open_pages[0].wait_for_timeout(LOOK_EVERY_MS)
             except Exception:
                 break
-            if look():
+            got = look()
+            if pending and not totals["seen_now"]:      # the page has settled: now ask Claude
+                n = claude_round()
+                totals["filled"] += n
+                got += n
+            if got:
                 msg = note_it()
         try:
             ctx.close()

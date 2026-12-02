@@ -201,6 +201,12 @@ SETTINGS = [
     Setting("cover_note_model", "Claude model for cover notes", "Applying", "text", "sonnet",
             "sonnet writes better notes; haiku uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
+    Setting("form_ai", "Let Claude fill the form boxes the rules can't", "Applying", "bool", True,
+            "Claude only sends answers; the filler checks each one and types it in. Boxes it filled get a "
+            "yellow outline. Passwords, consent ticks and ID numbers are never sent to Claude."),
+    Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
+            "sonnet answers better; haiku is faster and uses less of your Claude plan.",
+            choices=("haiku", "sonnet", "opus")),
 
     Setting("company_info_days", "Reuse company info for (days)", "Applying", "int", 30, min=1, max=365,
             help="Company info comes from Claude's memory (it can't browse), so it can be out of date."),
