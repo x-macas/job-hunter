@@ -15,7 +15,8 @@ def test_never_sent_to_claude():
           "Search jobs", "Keywords", "Referral employee name", "Signature", "loginPassword"]
     for label in no:
         assert not formai.askable({"kind": "text", "label": label}), label
-    assert not formai.askable({"kind": "checkbox", "label": "I am over 18"})       # tick boxes stay yours
+    assert formai.askable({"kind": "checkbox", "label": "I am over 18"})           # Claude may tick this
+    assert not formai.askable({"kind": "checkbox", "label": "Accept performance cookies"})   # never cookies
     assert not formai.askable({"kind": "file", "label": "Resume"})
     for label in ["Why do you want to join Acme?", "Total years of experience", "Preferred work location"]:
         assert formai.askable({"kind": "text", "label": label}), label

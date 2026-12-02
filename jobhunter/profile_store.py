@@ -75,6 +75,9 @@ FIELDS = [
 ]
 
 BY_KEY = {f.key: f for f in FIELDS}
+# What almost every application form asks for. The Apply page warns when one of these is empty.
+FORM_BASICS = ("full_name", "email", "phone", "city", "country", "address_line1", "state", "postal_code",
+               "college", "degree", "grad_year")
 
 
 def get_all(conn) -> dict:

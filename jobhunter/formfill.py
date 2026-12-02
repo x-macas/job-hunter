@@ -8,20 +8,25 @@ Safety (security rule 7):
 - It NEVER clicks Submit or Apply. It types into boxes, picks options, attaches
   your resume, then leaves the window open for you.
 - While the window is open it looks again every 2 seconds, so boxes that show up
-  later (after you press Apply, or on the next step) get filled too. Each box is
-  filled once: what you type or clear is never changed.
-- Consent boxes ("I agree to the privacy policy") are left for you to tick.
-- Passwords, captchas and hidden boxes are never touched.
+  later (after you press Next, or on the next step) get filled too. A box is filled
+  once: what you type or clear is never changed back.
+- Pressing Fill again for the same job fills what's still empty in the open window
+  (it doesn't close it). If the window has to restart, your sign-in to the job site
+  is kept: its session cookies are saved for the restart only (data/, owner-only file).
+- Consent boxes ("I agree to the privacy policy") are ticked for you when Settings
+  says so (you still read them before you submit); otherwise they're left for you.
+- Passwords, captchas, robot-trap boxes and cookie switches are never touched.
 - The page is untrusted: we only read the labels of its boxes, nothing on the
   page is run as an instruction.
 
 How a box is filled, in order:
-1. Your Profile (name, email, phone, links, college, CTC, notice period...).
+1. Your Profile (name, email, phone, links, college, past jobs, skills...).
 2. Your saved Answers, when the question is close enough (Settings).
 3. The cover note, for a "cover letter" box. If the form wants a cover letter
    file, the note is made into a PDF (coverfile.py) and attached.
-Anything else is left empty and listed on the Apply page, so you can save an
-answer for next time.
+4. Claude (formai.py), for whatever is still empty once the page stops changing.
+   It gets no tools; our code checks each answer. Its boxes get a yellow outline.
+What's still empty is listed on the Apply page, so you can save an answer for next time.
 """
 
 import fcntl
@@ -42,6 +47,13 @@ LOCK = DATA_DIR / "formfill.lock"
 LOG = DATA_DIR / "formfill.log"
 PID_FILE = DATA_DIR / "formfill.pid"     # the open form window's helper, so Fill can replace it
 PAGES_DIR = DATA_DIR / "formfill-pages"   # form layouts seen (labels only)
+AGAIN_FILE = DATA_DIR / "formfill.again"  # "fill again" for the open window: holds the job id
+SESSION_FILE = DATA_DIR / "formfill-session.json"   # your job-site sign-in, kept only across a restart
+SESSION_MAX_AGE = 3 * 3600
+SETTLE_WAIT = 8         # seconds: ask Claude even if the page keeps changing
+STOP = [False]          # set when the website asks this helper to close its window
+HEADLESS = False        # tests run the window without showing it
+ROUTE = None            # tests serve their own page through this instead of the internet
 WAIT_FOR_YOU = 45 * 60  # seconds the window stays open for you before the helper quits
 LOOK_EVERY_MS = 2000    # how often it looks for new boxes while the window is open
 LABEL_MAX = 300
@@ -102,10 +114,20 @@ EDU_RULES = [
     (r"^\s*(from|start)|first\s*year|start\s*(date|year)", "edu_start_year"),
     (r"^\s*(to|end)\b|last\s*year|end\s*(date|year)|graduat|expected", "grad_year"),
 ]
-SECTION = re.compile(r"(work\s*experience|employment(\s*history)?|experience|education)\D{0,3}(\d+)", re.I)
+SECTION = re.compile(r"(work\s*experience|employment(\s*history)?|experience|education|languages?|websites?)\D{0,3}(\d+)",
+                     re.I)
 DATE_PART = re.compile(r"\b(month|year|mm|yyyy)\b", re.I)
 PLACEHOLDER = re.compile(r"^\s*(select(\s+(one|an?\s+option))?|choose(\s+(one|an?\s+option))?|please\s+select|--+|\.\.\.)?"
                          r"\s*\.{0,3}\s*$", re.I)
+# Cookie banners and "keep me signed in": not part of the application, never ticked.
+COOKIE = re.compile(r"cookie|remember\s+me|keep\s+me\s+(signed|logged)\s+in|stay\s+(signed|logged)\s+in|dark\s+mode", re.I)
+def is_placeholder(text: str) -> bool:
+    """'Select One', 'Select an option', '-- Select --', 'Choose...': nothing picked yet."""
+    t = " ".join((text or "").split())
+    return not t or bool(PLACEHOLDER.match(t)) or bool(
+        re.match(r"^[\s\-–—]*(select|choose|please\s+(select|choose))\b.{0,30}$", t, re.I))
+
+
 NEVER = re.compile(r"password|captcha|verification\s*code|otp\b|signature|"
                    r"robots?\s*only|not\s+for\s+humans|if\s+you.?re\s+human|honeypot|beecatcher", re.I)   # last ones: bot traps
 CONSENT = re.compile(r"\bi\s+(agree|accept|consent|confirm|acknowledge|certify)|privacy\s*policy|terms|consent", re.I)
@@ -142,33 +164,98 @@ def busy() -> bool:
     return False
 
 
-def _running_pid() -> int | None:
-    """The helper's process number, only if that process really is our form filler."""
+def running_info() -> dict | None:
+    """The open form window's helper: {"pid", "job", "started"}, only if that process really is our form filler."""
     try:
-        pid = int(PID_FILE.read_text().strip())
+        raw = PID_FILE.read_text().strip()
+        info = json.loads(raw) if raw.startswith("{") else {"pid": int(raw), "job": None, "started": 0}
+        pid = int(info["pid"])
         cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    return pid if b"jobhunter.formfill" in cmd else None
+    return info if b"jobhunter.formfill" in cmd else None
+
+
+def _running_pid() -> int | None:
+    info = running_info()
+    return int(info["pid"]) if info else None
+
+
+def code_changed_since(started: float) -> bool:
+    """The filler was updated after the open window started, so that window runs old code."""
+    return any(p.stat().st_mtime > started for p in (PROJECT_DIR / "jobhunter").glob("*.py"))
+
+
+def ask_again(job_id: int) -> None:
+    """Tell the open window to fill what's still empty on its page (it checks every 2 seconds)."""
+    write_private_file(AGAIN_FILE, str(int(job_id)).encode())
+
+
+def _take_again(job_id: int) -> bool:
+    try:
+        wanted = AGAIN_FILE.read_text().strip() == str(int(job_id))
+    except OSError:
+        return False
+    AGAIN_FILE.unlink(missing_ok=True)
+    return wanted
 
 
 def stop_running(wait_s: float = 8.0) -> bool:
-    """Close the open form window (its helper and its browser). True when nothing is running after."""
+    """Close the open form window. First politely (the helper keeps your job-site sign-in for the next
+    window and closes its browser), then by force. True when nothing is running after."""
     import os
     import signal
     pid = _running_pid()
     if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)          # the helper only: it closes its own browser
+        except ProcessLookupError:
+            pass
+        end = time.time() + wait_s
+        while time.time() < end and _running_pid() is not None:
+            time.sleep(0.2)
+        # Whatever is left of that window (an older helper doesn't close its browser itself, or it didn't
+        # finish in time): the helper started its own process group, so this closes only its browser.
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(pid, sig)          # the helper started its own group: this closes its browser too
-            except ProcessLookupError:
+                os.killpg(pid, sig)
+            except (ProcessLookupError, PermissionError):
                 break
-            end = time.time() + wait_s / 2
-            while time.time() < end and _running_pid() is not None:
+            end = time.time() + 2
+            while time.time() < end:
+                try:
+                    os.killpg(pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
                 time.sleep(0.2)
-            if _running_pid() is None:
-                break
+            else:
+                continue
+            break
     return not busy()
+
+
+def _save_session(ctx) -> None:
+    """Keep your sign-in to the job site (its session cookies) for the next window only."""
+    try:
+        cookies = [c for c in ctx.cookies() if (c.get("expires") or -1) < 0]
+    except Exception:
+        return                                   # the browser is already gone
+    if cookies:
+        write_private_file(SESSION_FILE, json.dumps({"saved": time.time(), "cookies": cookies}).encode())
+
+
+def _restore_session(ctx) -> None:
+    try:
+        data = json.loads(SESSION_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    finally:
+        SESSION_FILE.unlink(missing_ok=True)     # used once, then gone
+    if time.time() - float(data.get("saved") or 0) < SESSION_MAX_AGE:
+        try:
+            ctx.add_cookies(data.get("cookies") or [])
+        except Exception:
+            pass
 
 
 def start(job_id: int) -> None:
@@ -252,7 +339,8 @@ HEARD_ALTS = ["Career Site", "Careers Site", "Careers Page", "Company Website", 
               "Company Careers Website", "Website"]
 # Language level boxes ("Written level", "Spoken level"): your answer, else the highest-sounding choice.
 LEVEL = re.compile(r"\b(written|spoken|reading|speaking|writing|oral|language)\b.{0,20}\b(level|proficiency)\b", re.I)
-LEVEL_ALTS = ["Fluent", "Native", "Advanced", "Proficient", "Expert", "Excellent", "Full professional proficiency"]
+LEVEL_ALTS = ["Fluent", "Advanced", "Proficient", "Full professional proficiency", "Professional working proficiency",
+              "Excellent", "Expert"]           # never "Native": that's not true for English
 # Some forms (Avature) have one Experience and one Education block without numbers. A box named
 # just "Company" or "Position title" starts the job block, "Degree" or "Place of education" the education block.
 LOOSE_JOB = re.compile(r"^\s*(company|employer|position(\s*title)?|job\s*title)\s*[*✱]?\s*$", re.I)
@@ -282,7 +370,23 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
     Returns (value, key) with value None when the Profile doesn't have it, None when the box
     isn't one we know, or SKIP to leave the box alone."""
     n = int(sec.group(3))
-    if sec.group(1).lower().startswith("edu"):
+    block = sec.group(1).lower()
+    if block.startswith("language"):
+        if n != 1:
+            return SKIP                   # only one language is known
+        if re.search(r"fluent", label, re.I):
+            return ("Yes", "lang_fluent")
+        if re.search(r"comprehension|overall|reading|speaking|writing|listening|proficiency|level", label, re.I):
+            return ("Fluent", "lang_level")
+        if re.search(r"language", label, re.I):
+            return (pv.get("language") or "English", "language")
+        return None
+    if block.startswith("website"):
+        if not re.search(r"url|link|website|address", label, re.I):
+            return None
+        sites = [pv[k] for k in ("github_url", "portfolio_url") if pv.get(k)]
+        return (sites[n - 1], "website") if n <= len(sites) else SKIP
+    if block.startswith("edu"):
         key = next((k for p, k in EDU_RULES if re.search(p, label, re.I)), None)
         if key is None:
             return None
@@ -310,14 +414,20 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
-         cover_file=None, cover_done=False, resume_done=False, ask=None) -> tuple[list[dict], list[str], list[str]]:
+         cover_file=None, cover_done=False, resume_done=False, ask=None, tick_consent=False,
+         resume_shown=False) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
     upload box is not guessed to be the resume box.
-    ask: if a list is given, the boxes no rule or saved answer could fill are added to it (for Claude).
+    ask: if a list is given, the boxes no rule or saved answer could fill are added to it (for Claude),
+    each with the block it sits in as "section".
+    tick_consent: tick "I agree" boxes too (Settings), instead of leaving them for you.
+    resume_shown: your resume's file name is already on this page, so no second copy goes in.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
+    pv["language"] = next((r["answer"] for r in saved or [] if (r["question"] or "").strip().lower() == "language"
+                           and (r["answer"] or "").strip()), "English")
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
         pv["first_name"] = pv["first_only"]    # the middle name goes in its own box
     actions, unanswered, left = [], [], []
@@ -344,6 +454,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if kind == "file":
             plain = len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known
             if (RESUME.search(label) or plain) and have_resume:
+                if resume_shown:
+                    continue              # your resume is already on this page: no second copy
                 actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
                                 "from": "resume", "label": label,
                                 "file_name": upload_name(prof.get("full_name", ""), "Resume")})
@@ -354,17 +466,25 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             elif f.get("required"):
                 unanswered.append(label)
             continue
+        if kind == "checkbox" and COOKIE.search(label):
+            continue                                  # cookie banners and "remember me": not the application
+        if f.get("filled") and kind in ("radio", "checkbox", "rich"):
+            continue                                  # already chosen or ticked: never changed
         if kind == "checkbox" and CONSENT.search(label):
-            left.append(label)
+            if tick_consent:
+                actions.append({"id": f["id"], "kind": "checkbox", "value": "check", "from": "consent",
+                                "label": label, "key": "consent"})
+            else:
+                left.append(label)
             continue
-        if kind in ("listbutton", "select2") and not PLACEHOLDER.match(f.get("current") or ""):
+        if kind in ("listbutton", "select2") and not is_placeholder(f.get("current") or ""):
             continue                                  # a choice is already made: leave it
         if f.get("prompt") and (f.get("current") or "").strip() and not re.search(r"\bskills?\b", label, re.I):
             continue                                  # a Workday prompt that already has a pick
         if kind == "listbutton" and " " not in label and re.search(r"[a-z][A-Z]", label):
             continue                                  # a code name, not a question (a site menu)
         value, source, alts, rule, key = None, None, None, None, None
-        if kind == "textarea" and COVER.search(label):
+        if kind in ("textarea", "rich") and COVER.search(label):
             value, source = (cover_note or None), "cover note"
         if not (f.get("section") or "").strip():
             if LOOSE_JOB.search(label):
@@ -406,26 +526,31 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 value, source = answer_bank.fill(row["answer"], company, role), f"answer #{row['id']}"
         if value is None and kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
             value, source = HEARD_ALTS[0], "usual answer"
+        where = sec.group(0) if sec else (f.get("section") or "")
         if value is None:
+            if f.get("filled"):
+                continue                              # it already has something in it
             if f.get("required") or kind in ("textarea", "select", "radio", "listbutton", "select2"):
                 unanswered.append(label)
-            if ask is not None and kind != "checkbox":
-                ask.append(f)
+            if ask is not None:
+                ask.append(f | {"section": where})
             continue
         if key == "college":
             alts = _school_names(pv)
         if kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
             alts = [value] + HEARD_ALTS
-        if kind in ("select", "radio", "listbutton", "combobox", "select2") and LEVEL.search(label):
+        if kind in ("select", "radio", "listbutton", "combobox", "select2") and (LEVEL.search(label) or key == "lang_level"):
             alts = [value] + LEVEL_ALTS
         if key == "country" and re.search(r"region", label, re.I):
             alts = [value, "Asia", "Asia Pacific", "Asia-Pacific", "APAC", "South Asia"]
         if f.get("itype") == "number" and isinstance(value, str) and not re.fullmatch(r"\s*\d[\d,]*(\.\d+)?\s*", value):
             unanswered.append(f"{label} (this box takes only a number)")
             if ask is not None:
-                ask.append(f)
+                ask.append(f | {"section": where})
             continue
         alts = alts or [value]
+        if f.get("filled") and kind in ("text", "textarea", "date", "combobox") and key not in ("phone", "form_skills"):
+            continue                                  # it already has something in it: never overwritten
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
             have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
             skills = [x.strip() for x in value.split(",") if x.strip() and _skill_key(x) not in have]
@@ -443,7 +568,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if option is None:
                 unanswered.append(label)
                 if ask is not None and key != "college":
-                    ask.append(f)
+                    ask.append(f | {"section": where})
                 continue
             value = option
         elif kind == "checkbox":
@@ -458,25 +583,40 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
 
 # Runs inside the page: list the visible boxes with their labels. Read only, plus a
 # data-jh attribute on each box so we can find it again.
+# Called with "prefix" (new boxes only) or {prefix, all, mark}: all=True lists every box again
+# (to fill what's still empty); mark=False changes nothing on the page (only for looking).
 READ_FIELDS_JS = r"""
-(prefix) => {
+(arg) => {
+  const prefix = typeof arg === 'string' ? arg : arg.prefix;
+  const all = typeof arg === 'object' && !!arg.all;
+  const mark = !(typeof arg === 'object' && arg.mark === false);
   const out = [];
   const seen = new Set();
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
                         getComputedStyle(el).visibility !== 'hidden';
+  // One level up, also out of a web component's own inner page (its "shadow root")
+  const up = el => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+  const byId = (el, id) => {
+    const root = el.getRootNode && el.getRootNode();
+    return (root && root.getElementById && root.getElementById(id)) || document.getElementById(id);
+  };
+  const PH = /^\s*(select(\s+(one|an?\s+option))?|choose(\s+(one|an?\s+option))?|please\s+select|--+|\.\.\.)?\s*\.{0,3}\s*$/i;
+  const isPH = t => !t || PH.test(t) || /^[\s\-–—]*(select|choose|please\s+(select|choose)|pick)\b.{0,30}$/i.test(t);
   const WEAK = /^(attach|upload|browse|choose( a)? file|select|select\.\.\.|type your response|start typing\.*)?\s*[*✱]?$/i;
   // The question text for a box: its own label first, else the nearest container's label.
   // Climb only while the container holds no other box, so we never borrow another question's label.
-  const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"]';
+  const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"], [role=combobox], ' +
+                '[role=radiogroup], [role=checkbox], [contenteditable="true"]';
   const others = (p, el) => [...p.querySelectorAll(BOXES)]
-    .some(x => x !== el && !(el.type === 'radio' && x.type === 'radio' && x.name === el.name));
+    .some(x => x !== el && !el.contains(x) && !x.contains(el) &&
+               !(el.type === 'radio' && x.type === 'radio' && x.name === el.name));
   const near = el => {
-    let p = el.parentElement;
-    for (let i = 0; i < 7 && p && !others(p, el); i++, p = p.parentElement) {
+    let p = up(el);
+    for (let i = 0; i < 7 && p && !others(p, el); i++, p = up(p)) {
       for (const l of p.querySelectorAll('legend, label, .application-label, [class*="label"], [class*="question-title"]')) {
         if (l.contains(el) || l.querySelector('input, select, textarea')) continue;
-        const tgt = l.htmlFor && document.getElementById(l.htmlFor);
+        const tgt = l.htmlFor && byId(l, l.htmlFor);
         if (tgt && tgt.matches('input[type=radio], input[type=checkbox]')) continue;   // an option's own label
         const t = text(l);
         if (t && !WEAK.test(t)) return t;
@@ -495,10 +635,10 @@ READ_FIELDS_JS = r"""
     if (el.labels && el.labels.length) t = text(el.labels[0]);
     if (!t && el.getAttribute('aria-label')) t = el.getAttribute('aria-label');
     const by = el.getAttribute('aria-labelledby');
-    if (!t && by) t = by.split(/\s+/).map(id => text(document.getElementById(id))).join(' ').trim();
+    if (!t && by) t = by.split(/\s+/).map(id => text(byId(el, id))).join(' ').trim();
     if (!t || WEAK.test(t)) t = near(el) || t;
     // grey hint text inside the box ("YOUR FIRST NAME"), but not masks like "XXXXXX"
-    const ph = (el.getAttribute('placeholder') || '').trim();
+    const ph = (el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '').trim();
     if ((!t || WEAK.test(t)) && ph && !/^[x0-9\s\-()+./]*$/i.test(ph)) t = ph;
     if (!t || WEAK.test(t)) t = (t + ' ' + (el.id || el.getAttribute('name') || '').replace(/[_-]+/g, ' ')).trim();
     if (DATE.test(t)) { const g = groupLabel(el); if (g) t = g + ' ' + t; }   // "Month" -> "From Month"
@@ -508,8 +648,8 @@ READ_FIELDS_JS = r"""
   // A date split into Month / Year boxes: the label of the whole date ("From", "To").
   const DATE = /^(month|year|day|mm|yyyy|dd)\s*[*✱]?$/i;
   const groupLabel = el => {
-    let p = el.parentElement;
-    for (let i = 0; i < 6 && p; i++, p = p.parentElement) {
+    let p = up(el);
+    for (let i = 0; i < 6 && p; i++, p = up(p)) {
       for (const l of p.querySelectorAll('legend, label')) {
         if (l.contains(el) || l.querySelector('input, select, textarea')) continue;
         const t = text(l);
@@ -518,10 +658,23 @@ READ_FIELDS_JS = r"""
     }
     return '';
   };
+  // The question of a group of choices (radio buttons): its legend, its own name, or the text near it.
+  const groupQuestion = (el, first) => {
+    const set = first.closest('fieldset');
+    const legend = set && set.querySelector('legend');
+    if (legend && text(legend)) return text(legend);
+    const g = el.getAttribute('role') === 'radiogroup' ? el : first.closest('[role=radiogroup]');
+    if (g) {
+      if (g.getAttribute('aria-label')) return g.getAttribute('aria-label').trim();
+      const by = g.getAttribute('aria-labelledby');
+      if (by) { const t = by.split(/\s+/).map(id => text(byId(g, id))).join(' ').trim(); if (t) return t; }
+    }
+    return near(g || first);
+  };
   // What's already picked in a Workday prompt box (shown as a pill next to the box).
   const chosen = el => {
-    let p = el.parentElement;
-    for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+    let p = up(el);
+    for (let i = 0; i < 5 && p; i++, p = up(p)) {
       if (others(p, el)) break;           // reached another question's area: its pills aren't ours
       const pills = p.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="selectedItemList"] li');
       if (pills.length) return [...pills].map(text).join(', ');
@@ -530,8 +683,8 @@ READ_FIELDS_JS = r"""
   };
   // An upload box often has only "Upload a file" next to it; the heading above says what it's for.
   const fileContext = el => {
-    let p = el.parentElement, bits = [];
-    for (let i = 0; i < 8 && p; i++, p = p.parentElement) {
+    let p = up(el), bits = [];
+    for (let i = 0; i < 8 && p; i++, p = up(p)) {
       bits.push(p.getAttribute('data-automation-id') || '');
       const h = [...p.querySelectorAll('h1, h2, h3, h4, h5, legend, [role=heading]')]
         .find(h => h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -541,17 +694,17 @@ READ_FIELDS_JS = r"""
   };
   // Workday names of the few boxes around this one (kept in the layout file, to improve the filler).
   const autoChain = el => {
-    let p = el.parentElement, bits = [];
-    for (let i = 0; i < 4 && p; i++, p = p.parentElement) if (p.getAttribute('data-automation-id')) bits.push(p.getAttribute('data-automation-id'));
+    let p = up(el), bits = [];
+    for (let i = 0; i < 4 && p; i++, p = up(p)) if (p.getAttribute('data-automation-id')) bits.push(p.getAttribute('data-automation-id'));
     return bits.join(' < ').slice(0, 160);
   };
-  // A numbered block the box sits in, like "Work Experience 2" or "Education 1".
-  const SECTION = /(work\s*experience|employment|experience|education)\D{0,3}\d+/i;
+  // A numbered block the box sits in, like "Work Experience 2", "Education 1" or "Languages 1".
+  const SECTION = /(work\s*experience|employment|experience|education|languages?|websites?)\D{0,3}\d+/i;
   const sectionOf = el => {
-    let p = el.parentElement;
-    for (let i = 0; i < 12 && p; i++, p = p.parentElement) {
+    let p = up(el);
+    for (let i = 0; i < 12 && p; i++, p = up(p)) {
       const by = p.getAttribute('aria-labelledby');
-      const named = by ? by.split(/\s+/).map(id => text(document.getElementById(id))).join(' ') : '';
+      const named = by ? by.split(/\s+/).map(id => text(byId(p, id))).join(' ') : '';
       if (SECTION.test(named)) return named.match(SECTION)[0];
       // A heading counts only for a container that holds just one numbered block (not the whole page).
       const hs = [...p.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], legend')].filter(h => SECTION.test(text(h)));
@@ -561,70 +714,143 @@ READ_FIELDS_JS = r"""
     }
     return '';
   };
+  // Which step of the form this is ("My Information", "Application Questions"), for Claude.
+  const heads = [...document.querySelectorAll('[data-automation-id="pageHeader"], main h1, main h2, h1, h2')]
+    .filter(visible).map(text).filter(t => t && t.length < 80);
+  const step = ((document.title || '') + (heads.length ? ' | ' + heads[0] : '')).slice(0, 120);
+  // Every element in page order, also those inside web components
+  const every = [];
+  const visit = node => {
+    for (let c = node.firstElementChild; c; c = c.nextElementSibling) {
+      every.push(c);
+      if (c.shadowRoot) visit(c.shadowRoot);
+      visit(c);
+    }
+  };
+  visit(document);
+  const SEL = 'input, textarea, select, button[aria-haspopup="listbox"], [aria-haspopup="listbox"][role=button], ' +
+              '[role=combobox]:not(input), [role=radiogroup], [role=checkbox]:not(input), ' +
+              '[contenteditable="true"], [contenteditable=""]';
   let n = 0;
-  for (const el of document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"]')) {
+  // Our mark on a box: kept once given (so a second read finds the same box), new for a new box
+  const idOf = el => {
+    const had = el.getAttribute('data-jh');
+    if (had) return had;
+    if (!mark) return null;
+    const id = prefix + (n++);
+    el.setAttribute('data-jh', id);
+    return id;
+  };
+  const groupId = (members) => {
+    const had = members.map(m => m.getAttribute('data-jh')).find(Boolean);
+    if (had) return had.replace(/-\d+$/, '');
+    if (!mark) return null;
+    const id = prefix + (n++);
+    members.forEach((m, i) => m.setAttribute('data-jh', id + '-' + i));
+    return id;
+  };
+  const isSeen = el => el.hasAttribute('data-jh-seen');
+  const setSeen = el => { if (mark) el.setAttribute('data-jh-seen', '1'); };
+  for (const el of every) {
+    if (!el.matches(SEL)) continue;
+    const role = el.getAttribute('role') || '';
     // A drop-down made of a button and a pop-up list (Workday and others)
     // ...but never a button that would send its form when clicked.
     if (el.tagName === 'BUTTON' && el.type === 'submit' && el.form) continue;
     // ...and never the site's own menus (language, settings), only real questions.
-    if (el.tagName === 'BUTTON' && /utility|menu|navigation|language|settings/i.test(
+    if ((el.tagName === 'BUTTON' || role === 'button') && /utility|menu|navigation|language|settings/i.test(
         (el.getAttribute('data-automation-id') || '') + ' ' + (el.id || ''))) continue;
-    const type = el.tagName === 'BUTTON' ? 'listbutton' : (el.getAttribute('type') || el.tagName).toLowerCase();
+    // Select2's own box: read through its hidden list (below), not on its own
+    if (el.classList.contains('select2-selection') || el.closest('.select2-container')) continue;
+    if (role === 'switch') continue;                                  // on/off switches (dark mode, cookies)
+    if (role === 'checkbox' && el.tagName !== 'INPUT' && el.querySelector('input[type=checkbox]')) continue;
+    // A combobox wrapper holding a real input: the input is the box
+    if (role === 'combobox' && el.querySelector('input, select, textarea')) continue;
+    const editable = el.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+    if (editable && up(el) && up(el).closest && up(el).closest('[contenteditable="true"], [contenteditable=""]')) continue;
+    const type = el.tagName === 'BUTTON' || role === 'button' ? 'listbutton' :
+                 role === 'combobox' && el.tagName !== 'INPUT' ? 'listbutton' :
+                 role === 'radiogroup' ? 'ariaradio' : role === 'checkbox' && el.tagName !== 'INPUT' ? 'checkbox' :
+                 editable ? 'rich' : (el.getAttribute('type') || el.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'password'].includes(type)) continue;
-    if (type !== 'file' && !visible(el)) continue;
-    if (el.disabled || el.readOnly) continue;
+    // A radio button or tick box hidden behind a styled label still counts when its label shows
+    const shows = visible(el) || ((type === 'radio' || type === 'checkbox') && el.labels && [...el.labels].some(visible));
+    if (type !== 'file' && !shows) continue;
+    if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-readonly') === 'true') continue;
     // Each box is looked at once. Boxes that show up later (after you press Apply,
     // or on the next step) are picked up by a later look.
-    if (el.hasAttribute('data-jh-seen')) continue;
-    el.setAttribute('data-jh-seen', '1');
-    if (type === 'radio') {
-      const key = 'r:' + el.name;
+    if (!all && isSeen(el)) continue;
+    setSeen(el);
+    if (type === 'radio' || type === 'ariaradio') {
+      let group;
+      if (type === 'ariaradio') {
+        if (el.querySelector('input[type=radio]')) continue;       // real radio buttons inside: read those
+        group = [...el.querySelectorAll('[role=radio]')];
+      } else {
+        const root = el.getRootNode();
+        const box = el.closest('fieldset, [role=radiogroup]');
+        group = el.name ? [...root.querySelectorAll('input[type=radio]')].filter(r => r.name === el.name)
+                        : box ? [...box.querySelectorAll('input[type=radio]')] : [el];
+      }
+      if (!group.length) continue;
+      const key = group[0];
       if (seen.has(key)) continue;
       seen.add(key);
-      const group = [...document.querySelectorAll('input[type=radio]')].filter(r => r.name === el.name);
-      group.forEach(r => r.setAttribute('data-jh-seen', '1'));
-      const set = el.closest('fieldset');
-      const q = (set ? text(set.querySelector('legend')) : '') || near(el);
-      const id = prefix + (n++);
-      group.forEach((r, i) => r.setAttribute('data-jh', id + '-' + i));
-      out.push({id, kind: 'radio', label: q, required: group.some(r => r.required),
-                options: group.map(r => text(r.closest('label')) || (r.labels && r.labels.length ? text(r.labels[0]) : r.value))});
+      group.forEach(setSeen);
+      const id = groupId(group);
+      if (id === null) continue;
+      out.push({id, kind: 'radio', label: groupQuestion(el, group[0]), section: sectionOf(group[0]), step,
+                required: group.some(r => r.required || r.getAttribute('aria-required') === 'true') ||
+                          el.getAttribute('aria-required') === 'true',
+                filled: group.some(r => r.checked || r.getAttribute('aria-checked') === 'true'),
+                options: group.map(r => r.tagName === 'INPUT'
+                  ? (text(r.closest('label')) || (r.labels && r.labels.length ? text(r.labels[0]) : r.value))
+                  : (r.getAttribute('aria-label') || text(r)))});
       continue;
     }
-    const id = prefix + (n++);
-    el.setAttribute('data-jh', id);
-    const auto = el.getAttribute('data-automation-id') || '';
-    // Workday "prompt" boxes: you type, press Enter, and pick from a list (Country Phone Code, Skills, School)
-    const prompt = auto === 'searchBox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
-    const combo = el.getAttribute('role') === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
-    const date = el.getAttribute('role') === 'spinbutton' || /dateSection/i.test(auto);
     // A Select2 drop-down (Avature and others): the real list is hidden behind a box you click, and
     // its choices load only after it opens. We click that box, so it gets our mark instead.
     const s2box = el.tagName === 'SELECT' && el.classList.contains('select2-hidden-accessible') &&
                   !el.multiple && ![...el.options].some(o => text(o)) && el.nextElementSibling &&
                   el.nextElementSibling.querySelector('.select2-selection');
     if (s2box) {
-      el.removeAttribute('data-jh');
-      s2box.setAttribute('data-jh', id);
-      s2box.setAttribute('data-jh-seen', '1');
+      setSeen(s2box);
+      const id = idOf(s2box);
+      if (id === null) continue;
       const label = labelOf(el);
       const shown = text(s2box.querySelector('.select2-selection__rendered'));
-      out.push({id, kind: 'select2', label, options: [], section: sectionOf(el), prompt: false, auto: '', role: 'select2',
-                required: el.required || /[*✱]\s*$/.test(label) || !!el.closest('.isRequired'),
-                current: s2box.querySelector('.select2-selection__placeholder') ? '' : shown,
-                itype: '', uxi: '', around: ''});
+      const empty = !!s2box.querySelector('.select2-selection__placeholder') || isPH(shown);
+      out.push({id, kind: 'select2', label, options: [], section: sectionOf(el), step, prompt: false, auto: '',
+                role: 'select2', required: el.required || /[*✱]\s*$/.test(label) || !!el.closest('.isRequired'),
+                current: empty ? '' : shown, filled: !empty, itype: '', uxi: '', around: ''});
       continue;
     }
-    const kind = type === 'listbutton' ? 'listbutton' : el.tagName === 'SELECT' ? 'select' :
+    const id = idOf(el);
+    if (id === null) continue;
+    const auto = el.getAttribute('data-automation-id') || '';
+    // Workday "prompt" boxes: you type, press Enter, and pick from a list (Country Phone Code, Skills, School)
+    const prompt = auto === 'searchBox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
+    const combo = role === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
+    const date = role === 'spinbutton' || /dateSection/i.test(auto);
+    const kind = type === 'listbutton' ? 'listbutton' : type === 'rich' ? 'rich' : el.tagName === 'SELECT' ? 'select' :
                  el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' :
                  combo ? 'combobox' : date ? 'date' : 'text');
     let label = labelOf(el);
     if (kind === 'file') label = (label + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '') + ' ' +
                                   fileContext(el)).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
-    out.push({id, kind, label, required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
+    const picks = prompt ? chosen(el) : '';
+    const shown = kind === 'listbutton' ? text(el) : kind === 'rich' ? text(el) : '';
+    const sel = el.tagName === 'SELECT' && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+    const filled = kind === 'checkbox' ? (el.checked === true || el.getAttribute('aria-checked') === 'true') :
+                   kind === 'file' ? !!(el.files && el.files.length) :
+                   kind === 'select' ? !!sel && sel.value !== '' && !isPH(text(sel)) :
+                   kind === 'listbutton' ? !isPH(shown) : kind === 'rich' ? shown !== '' :
+                   ((el.value || '').trim() !== '' || picks !== '');
+    out.push({id, kind, label, step,
+              required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
-              current: kind === 'listbutton' ? text(el) : prompt ? chosen(el) : '', section: sectionOf(el), prompt,
-              auto: auto.slice(0, 80), role: el.getAttribute('role') || '', itype: (el.getAttribute('type') || '').toLowerCase(),
+              current: kind === 'listbutton' ? shown : prompt ? picks : '', filled, section: sectionOf(el), prompt,
+              auto: auto.slice(0, 80), role, itype: (el.getAttribute('type') || '').toLowerCase(),
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
   return out;
@@ -640,6 +866,14 @@ PICK_JS = r"""
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
                         getComputedStyle(el).visibility !== 'hidden';
   const seen = new Set(), out = [];
+  // querySelectorAll that also looks inside web components (their "shadow roots")
+  const deep = sel => {
+    const found = [...document.querySelectorAll(sel)];
+    const walk = root => root.querySelectorAll('*').forEach(e => {
+      if (e.shadowRoot) { found.push(...e.shadowRoot.querySelectorAll(sel)); walk(e.shadowRoot); } });
+    walk(document);
+    return found;
+  };
   const PICKED = '[data-automation-id="selectedItemList"], [data-automation-id="selectedItem"]';
   const add = (el, t) => {
     if (!el || seen.has(el) || !visible(el) || el.closest(PICKED)) return;   // an existing pick: clicking could remove it
@@ -650,12 +884,12 @@ PICK_JS = r"""
     el.setAttribute('data-jh-opt', id);
     out.push({id, text: t});
   };
-  document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]')
+  deep('[role="option"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]')
     .forEach(el => { if (!el.matches('.select2-results__message, .loading-results')) add(el, el.getAttribute('data-automation-label') || ''); });
   // Select2 lists ("Searching...", "No results found" and group headings are not choices)
-  document.querySelectorAll('.select2-container--open .select2-results__option')
+  deep('.select2-container--open .select2-results__option')
     .forEach(el => { if (!el.matches('.select2-results__message, .loading-results, [role="group"], [aria-disabled="true"]')) add(el); });
-  document.querySelectorAll('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
+  deep('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
     const row = cb.closest('[role="option"], li, [data-automation-label]') || (cb.parentElement && cb.parentElement.parentElement);
     if (row && [...seen].some(x => x.contains(cb))) return;     // its row is already a choice
     add(row && visible(row) ? row : cb, row ? (row.getAttribute('data-automation-label') || text(row)) : '');
@@ -824,7 +1058,11 @@ ADD_JS = r"""
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
   const HEAD = 'h1, h2, h3, h4, h5, h6, [role=heading], legend';
-  const kindOf = t => /work\s*experience|employment/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' : '';
+  const kindOf = t => {
+    t = (t || '').replace(/^\s*add(\s+another)?\s*/i, '');
+    return /work\s*experience|employment/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' :
+           /^\s*languages?\b/i.test(t) ? 'lang' : /^\s*websites?\b/i.test(t) ? 'web' : '';
+  };
   const out = [];
   for (const b of document.querySelectorAll('button')) {
     const t = text(b), al = b.getAttribute('aria-label') || '';
@@ -840,20 +1078,22 @@ ADD_JS = r"""
     out.push({kind, label: (t + ' ' + al).trim().slice(0, 80)});
   }
   const heads = [...document.querySelectorAll(HEAD)].map(text);
-  return {buttons: out, job: heads.filter(h => /work\s*experience\s*\d+/i.test(h)).length,
-          edu: heads.filter(h => /education\s*\d+/i.test(h)).length};
+  const count = re => heads.filter(h => re.test(h)).length;
+  return {buttons: out, job: count(/work\s*experience\s*\d+/i), edu: count(/education\s*\d+/i),
+          lang: count(/languages?\s*\d+/i), web: count(/websites?\s*\d+/i)};
 }"""
 
 
 def add_blocks(frame, want: dict, clicks: dict) -> list[str]:
-    """Press Workday's Add button under Work Experience / Education until there's a block for each
-    job (and the college) in your Profile. One press per kind per look; never more than 'want' presses."""
+    """Press Workday's Add button under Work Experience / Education / Languages / Websites until there's
+    a block for each job, the college, English and your links. One press per kind per look; never more
+    than 'want' presses."""
     try:
         info = frame.evaluate(ADD_JS)
     except Exception:
         return []
     pressed = []
-    for kind in ("job", "edu"):
+    for kind in ("job", "edu", "lang", "web"):
         have_button = any(b["kind"] == kind for b in info["buttons"])
         if have_button and info[kind] < want.get(kind, 0) and clicks.get(kind, 0) < want.get(kind, 0):
             try:
@@ -905,17 +1145,22 @@ def _lists_attached_file(fields: list[dict]) -> bool:
                for f in fields)
 
 
-def _upload_took(frame, box, name: str) -> bool:
-    """The file is in the box, or the page now shows its name (Workday takes the file and empties the box)."""
-    for _ in range(8):
-        frame.wait_for_timeout(400)
+def _upload_took(frame, box, name: str, wait_s: float = 15) -> bool:
+    """The file is in the box, or the page now shows its name. Workday takes the file, uploads it (slow on
+    a slow connection), empties the box and then shows the name, so this waits up to wait_s seconds."""
+    end = time.time() + wait_s
+    while time.time() < end:
+        frame.wait_for_timeout(500)
         try:
-            if box.evaluate("e => e.files.length"):
+            if box.evaluate("e => e.files.length", timeout=1000):
                 return True
         except Exception:
             pass   # the box was swapped out after the upload
-        if frame.evaluate("n => document.body.innerText.includes(n)", name):
-            return True
+        try:
+            if frame.evaluate("n => document.body.innerText.includes(n)", name):
+                return True
+        except Exception:
+            pass
     return False
 
 
@@ -971,7 +1216,7 @@ def _peek(frame, box, kind: str) -> list[str]:
         frame.page.keyboard.press("Escape")
     except Exception:
         pass
-    return [t for t in dict.fromkeys(texts) if not PLACEHOLDER.match(t)][:formai.MAX_CHOICES]
+    return [t for t in dict.fromkeys(texts) if not is_placeholder(t)][:formai.MAX_CHOICES]
 
 
 def _still_empty(frame, f: dict) -> dict | None:
@@ -980,28 +1225,42 @@ def _still_empty(frame, f: dict) -> dict | None:
     box = frame.locator(f'[data-jh="{f["id"]}"]')
     kind = f["kind"]
     if kind == "radio":
-        return None if frame.locator(f'[data-jh^="{f["id"]}-"]:checked').count() else f
+        if not frame.locator(f'[data-jh^="{f["id"]}-"]').count():
+            return None                               # gone: the page moved on
+        picked = frame.locator(f'[data-jh^="{f["id"]}-"]').evaluate_all(
+            "els => els.some(e => e.checked || e.getAttribute('aria-checked') === 'true')")
+        return None if picked else f
     if not box.count():
         return None
+    if kind == "checkbox":
+        return None if box.is_checked(timeout=1000) else f
+    if kind == "rich":
+        return None if box.inner_text(timeout=1000).strip() else f
     if kind in ("text", "textarea", "date", "combobox"):
         return None if box.input_value(timeout=1000).strip() else f
     if kind == "select":
         now = box.evaluate("e => e.selectedIndex >= 0 ? e.options[e.selectedIndex].text : ''")
-        return f if PLACEHOLDER.match(now or "") else None
+        return f if is_placeholder(now or "") else None
     if kind in ("listbutton", "select2"):
         now = box.inner_text(timeout=1000)
-        if not PLACEHOLDER.match(" ".join(now.split())):
+        if not is_placeholder(now):
             return None
         return f if f.get("options") else f | {"options": _peek(frame, box, kind)}
     return f
 
 
 # Boxes Claude filled get a yellow outline, so you can find and check them quickly.
-MARK_JS = """ids => ids.forEach(id => document.querySelectorAll(`[data-jh="${id}"], [data-jh^="${id}-"]`).forEach(e => {
-  const t = e.type === 'radio' ? (e.closest('label') || e.parentElement) : e;
-  t.style.outline = '3px solid #f2b705'; t.style.outlineOffset = '2px';
-  t.setAttribute('title', 'Filled by Claude: please check');
-}))"""
+MARK_JS = """ids => {
+  const all = [];
+  const walk = root => root.querySelectorAll('*').forEach(e => { all.push(e); if (e.shadowRoot) walk(e.shadowRoot); });
+  walk(document);
+  ids.forEach(id => all.filter(e => { const v = e.getAttribute('data-jh') || ''; return v === id || v.startsWith(id + '-'); })
+    .forEach(e => {
+      const t = e.type === 'radio' ? (e.closest('label') || e.parentElement) : e;
+      t.style.outline = '3px solid #f2b705'; t.style.outlineOffset = '2px';
+      t.setAttribute('title', 'Filled by Claude: please check');
+    }));
+}"""
 
 
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
@@ -1011,6 +1270,17 @@ def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], pick
     if a["kind"] == "select2":
         return _select2(frame, box, alts, search, picker=picker)
     return _listbutton(frame, box, alts, picker=picker)
+
+
+def _tick(box) -> None:
+    """Tick a box or pick a radio button. Some sites hide the real one behind a styled label,
+    so if a normal click can't reach it, send the click to it directly."""
+    try:
+        box.check(timeout=3000)
+    except Exception:
+        box.dispatch_event("click")
+        if not box.is_checked(timeout=1000):
+            raise
 
 
 def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, list[str]]:
@@ -1047,7 +1317,7 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                 continue
             if a["kind"] == "radio":
                 idx = by_id[a["id"]]["options"].index(a["value"])
-                frame.locator(f'[data-jh="{a["id"]}-{idx}"]').check(timeout=3000)
+                _tick(frame.locator(f'[data-jh="{a["id"]}-{idx}"]'))
             else:
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 if a["kind"] == "file":
@@ -1059,7 +1329,11 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
                 elif a["kind"] == "checkbox":
-                    box.check(timeout=3000)
+                    _tick(box)
+                elif a["kind"] == "rich":                    # a rich-text editor, not a plain box
+                    if not box.inner_text(timeout=2000).strip():   # never overwrite what's there
+                        box.click(timeout=3000)
+                        frame.page.keyboard.insert_text(a["value"])
                 elif a.get("key") == "phone" and _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
                     # Your own number with a 0 or +91 in front: put the plain number in.
                     _type_phone(frame, box, a["value"])
@@ -1098,6 +1372,12 @@ def form_url(job) -> str:
     return url
 
 
+def _ai_key(f: dict) -> tuple:
+    """The same question asked again (a page that drew its boxes again): reuse Claude's answer."""
+    return (f.get("section") or "", " ".join((f.get("label") or "").split()).lower(), f.get("kind"),
+            tuple(f.get("options") or []))
+
+
 def run(job_id: int) -> str:
     from playwright.sync_api import sync_playwright
 
@@ -1114,7 +1394,6 @@ def run(job_id: int) -> str:
         return "The job link isn't a normal https link, so the form wasn't opened."
     s = settings_store.get_all(conn)
     prof = profile_store.get_all(conn)
-    saved = answer_bank.all_answers(conn)
     note = cover.get(conn, job_id) or cover.usual(conn, job)
     cover_file, cover_problem = None, ""
     if note:
@@ -1125,9 +1404,17 @@ def run(job_id: int) -> str:
             cover_problem = f" Cover letter file not made: {e}"
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.chmod(0o700)
+    PAGES_DIR.mkdir(parents=True, exist_ok=True)
+    PAGES_DIR.chmod(0o700)
+    layout_file = PAGES_DIR / f"job-{int(job_id)}.json"
+    if layout_file.exists():                      # keep the last run's layout too, to compare
+        layout_file.replace(PAGES_DIR / f"job-{int(job_id)}.prev.json")
     with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(str(PROFILE_DIR), headless=False, accept_downloads=False,
+        ctx = pw.chromium.launch_persistent_context(str(PROFILE_DIR), headless=HEADLESS, accept_downloads=False,
                                                     viewport=None)
+        if ROUTE is not None:
+            ctx.route("**/*", ROUTE)
+        _restore_session(ctx)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         try:
@@ -1135,80 +1422,118 @@ def run(job_id: int) -> str:
         except Exception:
             pass
         resume = tailor.resume_for(job_id)
-        totals = {"filled": 0, "looks": 0}
-        unanswered, left, attached, not_attached, seen_boxes = [], [], [], [], []
-        # Boxes for Claude: collected while the page loads, asked once it stops changing
-        pending, asked, for_claude, ai_filled, ai_problem = {}, set(), [], [], [""]
-        # How many Work Experience / Education blocks to add on Workday-style forms
+        resume_name = upload_name(prof.get("full_name") or "", "Resume")
+        cover_name = upload_name(prof.get("full_name") or "", "Cover_Letter")
+        data = {"prof": prof, "saved": answer_bank.all_answers(conn)}   # read again when you press Fill again
+        totals = {"filled": 0, "looks": 0, "seen_now": 0}
+        left, ticked, seen_boxes, extra = [], [], [], []
+        result: dict[str, str] = {}   # each question's latest result: "filled", "missed" or "unanswered"
+        files: dict[str, bool] = {}   # each file's latest upload: did it go in?
+        done_ids, had_value, retried = set(), set(), set()   # boxes we filled / that had something / retried
+        pending, asked_ids, ai_cache, for_claude = {}, set(), {}, []
+        ai_filled, ai_problem = [], [""]
+        state = {"pending_since": None, "swept": True}
+        # How many Work Experience / Education / Languages / Websites blocks to add on Workday-style forms
         want_blocks = {"job": sum(1 for n in range(1, 4) if (prof.get(f"job{n}_title") or "").strip()),
-                       "edu": 1 if (prof.get("college") or "").strip() else 0}
+                       "edu": 1 if (prof.get("college") or "").strip() else 0, "lang": 1,
+                       "web": sum(1 for k in ("github_url", "portfolio_url") if (prof.get(k) or "").strip())}
         block_clicks = {}
 
-        def look() -> int:
-            """Fill the boxes that are new since the last look. Returns how many got filled."""
+        def keep(fid, fields, actions, un, missed, page_url):
+            """Write down how each box went (for the Apply page and the layout file)."""
+            by_id = {f["id"]: f for f in fields}
+            for a in actions:
+                ok = a["label"] not in missed
+                result[a["label"]] = "filled" if ok else "missed"
+                if a["kind"] == "file":
+                    files[a["file_name"]] = ok
+                if ok:
+                    done_ids.add((fid, a["id"]))
+                    if a.get("from") == "consent":
+                        ticked.append(a["label"])
+                elif a.get("key") in ("college", "form_skills"):
+                    retried.add((fid, a["id"]))      # a slow search: tried once is enough
+            labels = {a["label"] for a in actions}
+            for m in missed:
+                if m not in labels:
+                    extra.append(m)                  # "Skills (not in their list: ...)" and the like
+            for u in un:
+                if result.get(u) != "filled" or u not in labels:
+                    result[u] = "unanswered"
+            acted = {a["id"]: ("failed" if a["label"] in missed else a["from"].split(" #")[0]) for a in actions}
+            seen_boxes.extend({k: by_id[i].get(k) for k in ("label", "kind", "section", "auto", "role", "required",
+                                                            "prompt", "uxi", "around")}
+                              | {"page": page_url, "had_value": bool(by_id[i].get("filled")),
+                                 "outcome": acted.get(i, "unanswered" if by_id[i]["label"] in un else "-")}
+                              for i in by_id)
+
+        def look(full: bool = False) -> int:
+            """Fill the boxes that are new since the last look. With full=True, also every box that is
+            still empty and that nobody ever filled (a failed try gets one more go). Returns how many got filled."""
             totals["looks"] += 1
             totals["seen_now"] = 0
             got = 0
-            for pg in [p for p in ctx.pages if not p.is_closed()]:
-                for frame in pg.frames:   # some forms sit inside a frame (Greenhouse on a company site)
+            for pi, pg in enumerate([p for p in ctx.pages if not p.is_closed()]):
+                page_url = pg.url.split("?")[0][:200]
+                for fi, frame in enumerate(pg.frames):   # some forms sit inside a frame (Greenhouse on a company site)
                     for miss in NO_MATCH:
                         seen_boxes.append({"kind": "no-match", "label": ", ".join(miss["wanted"])[:200],
-                                           "choices": miss["choices"], "page": pg.url.split("?")[0][:200]})
+                                           "choices": miss["choices"], "page": page_url})
                     NO_MATCH.clear()
                     for kind in add_blocks(frame, want_blocks, block_clicks):
-                        seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})",
-                                           "page": pg.url.split("?")[0][:200]})
+                        seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})", "page": page_url})
                     try:
-                        fields = frame.evaluate(READ_FIELDS_JS, f"jh{totals['looks']}x")
+                        # marks unique across looks, pages and frames, so no two boxes ever share one
+                        fields = frame.evaluate(READ_FIELDS_JS, {"prefix": f"jh{totals['looks']}p{pi}f{fi}x",
+                                                                 "all": full})
                     except Exception:
                         continue
+                    fid = id(frame)
+                    had_value.update((fid, f["id"]) for f in fields if f.get("filled"))
+                    if full:
+                        # Only boxes still empty that nobody ever filled: if you cleared a box, it stays clear.
+                        fields = [f for f in fields if not f.get("filled") and (fid, f["id"]) not in done_ids
+                                  and (fid, f["id"]) not in had_value and (fid, f["id"]) not in retried]
+                        retried.update((fid, f["id"]) for f in fields)
+                    else:
+                        totals["seen_now"] += len(fields)
                     if not fields:
                         continue
-                    totals["seen_now"] += len(fields)
-                    seen_boxes.extend({k: f.get(k) for k in ("label", "kind", "section", "auto", "role", "required",
-                                                             "prompt", "uxi", "around")}
-                                      | {"page": pg.url.split("?")[0][:200]} for f in fields)
-                    cover_name = upload_name(prof.get("full_name") or "", "Cover_Letter")
-                    resume_name = upload_name(prof.get("full_name") or "", "Resume")
-                    actions, un, lf = plan(fields, prof, saved, note, job["company"], job["title"],
+                    shown = _on_page(frame, resume_name)
+                    actions, un, lf = plan(fields, data["prof"], data["saved"], note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
-                                           cover_done=cover_name in attached or _on_page(frame, cover_name),
-                                           resume_done=resume_name in attached or _on_page(frame, resume_name)
-                                           or _lists_attached_file(fields), ask=for_claude)
+                                           cover_done=bool(files.get(cover_name)) or _on_page(frame, cover_name),
+                                           resume_done=bool(files.get(resume_name)) or shown
+                                           or _lists_attached_file(fields),
+                                           ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown)
                     n, missed = apply_actions(frame, fields, actions)
+                    got += n
+                    keep(fid, fields, actions, un, missed, page_url)
                     # Drop-downs whose choices didn't match our answer: Claude sees the real choices next
                     for a in actions:
-                        if a["label"] in missed and a["kind"] in ("listbutton", "select2") \
+                        if a["label"] in missed and a["kind"] in ("listbutton", "select2", "combobox") \
                                 and a.get("key") not in ("college", "form_skills"):
                             for_claude.extend(f for f in fields if f["id"] == a["id"])
                     for f in for_claude:
-                        if s["form_ai"] and formai.askable(f) and f["label"] not in asked:
-                            pending[(id(frame), f["id"])] = (frame, f)
+                        if s["form_ai"] and formai.askable(f) and (fid, f["id"]) not in asked_ids:
+                            pending[(fid, f["id"])] = (frame, f)
                     for_claude.clear()
-                    got += n
-                    for a in actions:
-                        if a["kind"] == "file":
-                            (not_attached if a["label"] in missed else attached).append(a["file_name"])
-                    unanswered.extend(un + missed)
                     left.extend(lf)
                     for a in actions:
-                        if a["from"].startswith("answer #"):
+                        if a["from"].startswith("answer #") and a["label"] not in missed:
                             answer_bank.mark_used(conn, int(a["from"][8:]))
             totals["filled"] += got
             if len(seen_boxes) != totals.get("saved", 0):
                 # The form's layout (box names and types, never what's in them), to improve the filler later.
                 totals["saved"] = len(seen_boxes)
-                PAGES_DIR.mkdir(parents=True, exist_ok=True)
-                PAGES_DIR.chmod(0o700)
-                write_private_file(PAGES_DIR / f"job-{int(job_id)}.json",
-                                   json.dumps(seen_boxes[-400:], indent=1).encode())
+                write_private_file(layout_file, json.dumps(seen_boxes[-600:], indent=1).encode())
             return got
 
         def claude_round() -> int:
             """Ask Claude about the boxes still empty on a page that has stopped changing."""
             by_frame = {}
-            for frame, f in list(pending.values()):
-                asked.add(f["label"])
+            for key, (frame, f) in list(pending.items()):
+                asked_ids.add(key)
                 try:
                     f = _still_empty(frame, f)
                 except Exception:
@@ -1217,69 +1542,105 @@ def run(job_id: int) -> str:
                     by_frame.setdefault(frame, []).append(f)
             pending.clear()
             boxes = [f for fs in by_frame.values() for f in fs]
-            if not boxes:
-                return 0
-            try:
-                answers = formai.ask(conn, job, s, boxes)
-            except ai.AIError as e:
-                ai_problem[0] = f" Claude couldn't help this time: {e}"
-                return 0
+            need = list({_ai_key(f): f for f in boxes if _ai_key(f) not in ai_cache}.values())
+            if need:
+                try:
+                    answers = formai.ask(conn, job, s, need)
+                    for f in need:
+                        ai_cache[_ai_key(f)] = answers.get(f["id"])     # None: Claude had no true answer
+                    ai_problem[0] = ""
+                except ai.AIError as e:
+                    ai_problem[0] = f" Claude couldn't help this time: {e}"
             got = 0
             for frame, fs in by_frame.items():
-                acts = [a for f in fs if f["id"] in answers
-                        and (a := formai.to_action(f, *answers[f["id"]], _pick_option))]
+                acts = [a for f in fs if (ans := ai_cache.get(_ai_key(f)))
+                        and (a := formai.to_action(f, *ans, _pick_option))]
+                if not acts:
+                    continue
                 try:
                     n, missed = apply_actions(frame, fs, acts)
                     done = [a for a in acts if a["label"] not in missed]
                     frame.evaluate(MARK_JS, [a["id"] for a in done])
                 except Exception:
                     continue
-                ai_filled.extend(a["label"] for a in done)
+                for a in done:
+                    ai_filled.append(a["label"])
+                    result[a["label"]] = "filled"
+                    done_ids.add((id(frame), a["id"]))
+                    seen_boxes.append({"kind": "claude", "label": a["label"][:200], "page": frame.url.split("?")[0][:200]})
                 got += n
+            totals["filled"] += got
             return got
 
         def note_it() -> str:
-            filled, ticks = totals["filled"], list(dict.fromkeys(left))
             by_ai = list(dict.fromkeys(ai_filled))
-            msg = (f"Filled {filled} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
+            still = [q for q, how in result.items() if how != "filled"]
+            ticks_left = [t for t in dict.fromkeys(left) if result.get(t) != "filled"]
+            ok_files = [n for n, ok in files.items() if ok]
+            bad_files = [n for n, ok in files.items() if not ok]
+            ticked_now = list(dict.fromkeys(ticked))
+            msg = (f"Filled {totals['filled']} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
                    + (f" Claude filled {len(by_ai)} of them (yellow outline, check these): {'; '.join(by_ai[:8])}"
                       + (" and more." if len(by_ai) > 8 else ".") if by_ai else "")
+                   + (f" Ticked for you (read them first): {'; '.join(t[:80] for t in ticked_now[:4])}."
+                      if ticked_now else "")
                    + ai_problem[0]
-                   + (f" Attached: {', '.join(dict.fromkeys(attached))}." if attached else "")
-                   + (f" Couldn't attach {', '.join(dict.fromkeys(not_attached))}: attach it yourself."
-                      if not_attached else "")
-                   + (f" Tick these yourself: {'; '.join(ticks[:5])}." if ticks else "")
+                   + (f" Attached: {', '.join(ok_files)}." if ok_files else "")
+                   + (f" Couldn't attach {', '.join(bad_files)}: attach it yourself." if bad_files else "")
+                   + (f" Tick these yourself: {'; '.join(ticks_left[:5])}." if ticks_left else "")
                    + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "
-                      "as soon as they show up." if filled < 3 else ""))
-            cover.put(conn, job_id, "\n".join(u for u in dict.fromkeys(unanswered) if u not in by_ai), "unanswered")
+                      "as soon as they show up." if totals["filled"] < 3 else ""))
+            cover.put(conn, job_id, "\n".join(dict.fromkeys(still + extra)), "unanswered")
             cover.put(conn, job_id, msg, "fill_log")
             return msg
 
-        look()
-        msg = note_it()
-        # Leave the window for you, and keep filling boxes that show up later (after you press
-        # Apply, or on the next step). It never presses anything. Quits when you close the window.
-        deadline = time.time() + WAIT_FOR_YOU
-        while time.time() < deadline:
-            open_pages = [p for p in ctx.pages if not p.is_closed()]
-            if not open_pages:
-                break
-            try:
-                open_pages[0].wait_for_timeout(LOOK_EVERY_MS)
-            except Exception:
-                break
-            got = look()
-            if pending and not totals["seen_now"]:      # the page has settled: now ask Claude
-                n = claude_round()
-                totals["filled"] += n
-                got += n
-            if got:
-                msg = note_it()
+        msg = ""
         try:
-            ctx.close()
-        except Exception:
-            pass
+            look()
+            msg = note_it()
+            # Leave the window for you, and keep filling boxes that show up later (after you press
+            # Next, or on the next step). It never presses Next or Submit. Quits when you close the window.
+            deadline = time.time() + WAIT_FOR_YOU
+            while time.time() < deadline and not STOP[0]:
+                open_pages = [p for p in ctx.pages if not p.is_closed()]
+                if not open_pages:
+                    break
+                try:
+                    open_pages[0].wait_for_timeout(LOOK_EVERY_MS)
+                except Exception:
+                    break
+                if STOP[0]:
+                    break
+                again = _take_again(job_id)
+                if again:      # you pressed Fill again: use your latest Profile and answers, try everything once more
+                    data["prof"], data["saved"] = profile_store.get_all(conn), answer_bank.all_answers(conn)
+                    retried.clear()
+                    asked_ids.clear()
+                    for k in [k for k, v in ai_cache.items() if v is None]:
+                        del ai_cache[k]
+                    deadline = time.time() + WAIT_FOR_YOU
+                got = look()
+                if totals["seen_now"]:
+                    state["swept"] = False                 # the page changed: look it over again once it settles
+                if pending and state["pending_since"] is None:
+                    state["pending_since"] = time.time()
+                settled = not totals["seen_now"] or (
+                    bool(pending) and time.time() - state["pending_since"] >= SETTLE_WAIT)
+                if again or (settled and not state["swept"]):
+                    got += look(full=True)                 # one more go at what failed or is still empty
+                    state["swept"] = True
+                if pending and (settled or again):
+                    got += claude_round()
+                    state["pending_since"] = None
+                if got or again:
+                    msg = note_it()
+        finally:
+            _save_session(ctx)
+            try:
+                ctx.close()
+            except Exception:
+                pass
     conn.close()
     return msg
 
@@ -1296,7 +1657,11 @@ def main(argv: list[str]) -> int:
             print("A form is already open. Close that window first.")
             return 0
         import os
-        write_private_file(PID_FILE, str(os.getpid()).encode())
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: STOP.__setitem__(0, True))   # close politely (see stop_running)
+        write_private_file(PID_FILE, json.dumps({"pid": os.getpid(), "job": int(argv[1]),
+                                                 "started": time.time()}).encode())
+        AGAIN_FILE.unlink(missing_ok=True)
         try:
             print(run(int(argv[1])), flush=True)
         finally:

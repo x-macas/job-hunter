@@ -118,15 +118,26 @@ Emails and the form filler then use that PDF for that job. Needs LaTeX: `sudo dn
 
 **Fill for me** on a job's Apply page opens the form in a separate browser window (its own empty profile,
 no saved logins). It keeps watching that window, so after I press Next, the next page gets filled too.
-It never presses Next or Submit.
+It never presses Next or Submit. The aim is every box filled; I read them and remove what I don't want.
 
-1. **Rules and my saved answers** fill what they know: Profile details, past jobs, college, skills, resume
-   and cover letter uploads, and drop-downs of many kinds (Workday, Select2/Avature, plain lists).
-2. **Claude** gets the boxes still empty once the page stops changing, in one call (Settings can turn this
-   off or change the model). It has no tools: it only returns answers. Our code checks each one: a drop-down
-   answer must be one of the real choices (the filler opens the list to read them), number boxes take only
-   numbers. Passwords, captchas, robot-trap boxes, consent ticks, ID numbers, date of birth and bank details
-   are never sent to it. Boxes Claude filled get a yellow outline; the Apply page lists them.
+1. **Rules and my saved answers** fill what they know: Profile details, past jobs, college, languages,
+   links, skills, resume and cover letter uploads (never a second copy), and drop-downs and boxes of many
+   kinds: Workday, Select2/Avature, plain lists, ARIA widgets, rich-text editors, boxes inside web components.
+   On Workday it presses Add under Work Experience, Education, Languages and Websites.
+2. **Consent ticks** ("I agree", "I acknowledge") are ticked too, and listed on the Apply page (Settings can
+   turn this off). Cookie switches and robot-trap boxes are never touched.
+3. **Claude** gets the boxes still empty once the page stops changing (Settings can turn this off or change
+   the model). It has no tools: it only returns answers. Our code checks each one: a drop-down answer must be
+   one of the real choices (the filler opens the list to read them), number boxes take only numbers.
+   Passwords, captchas, ID numbers, date of birth and bank details are never sent to it, and it never makes
+   up an address or a number. Boxes Claude filled get a yellow outline; the Apply page lists them.
+4. When a page settles, a failed box gets one more try. Pressing **Fill for me** again for the same job
+   fills what's still empty in the open window, with my latest Profile and answers, instead of closing it.
+   If the window has to restart (another job, or a newer filler), my sign-in to the job site is kept:
+   its session cookies are saved in `data/` (owner-only) for that one restart and then deleted.
+
+The Apply page warns when the Profile is missing something forms always ask for (like Address line 1 or
+PIN code); nothing can guess those.
 
 ## Backups
 

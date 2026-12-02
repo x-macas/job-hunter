@@ -10,9 +10,10 @@
   <h2>Apply in 3 steps</h2>
   <ol class="steps">
     <li>Check the cover note below (write one if the form asks for it).</li>
-    <li>Press <strong>Fill the form for me</strong>. A separate browser opens the job's form and fills what it can.
-      If the page has an Apply button, press it in that window: new boxes get filled as soon as they show up.
-      Read every box, fix anything wrong, then press Submit yourself. The website never submits for you.</li>
+    <li>Press <strong>Fill the form for me</strong>. A separate browser opens the job's form and fills every box it can
+      (boxes Claude filled have a yellow outline). Press Next or Apply in that window yourself: each new page gets
+      filled as soon as it shows up. Pressing Fill again fills what's still empty in the same window.
+      Read every box, fix or remove anything you don't want, then press Submit yourself. The website never submits for you.</li>
     <li>Come back and press <strong>I applied</strong>, so it goes on the Tracker.</li>
   </ol>
   <div class="row">
@@ -41,6 +42,11 @@
     {% endif %}
   </div>
   {% if not filler.ready %}<p class="small muted">{{ filler.why }}</p>{% endif %}
+  {% if missing %}
+  <p class="small"><strong>Forms will ask for these, but your Profile doesn't have them yet:</strong>
+    {{ missing | join(', ') }}. <a href="{{ url_for('pages.profile') }}">Add them on the Profile page</a>
+    and every form gets them. Nothing can guess these for you.</p>
+  {% endif %}
   <div class="stack" id="uploads">
     <h3>Files the form filler attaches for this job</h3>
     <p class="small">

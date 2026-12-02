@@ -43,7 +43,12 @@ def apply_job(job_id):
                   "your usual cover letter from the Profile, with this job's company and role put in"
                   if cover.usual(db, job) else None),
     }
+    from . import profile_store
+    prof = profile_store.get_all(db)
+    missing = [f.label for f in profile_store.FIELDS if f.key in profile_store.FORM_BASICS
+               and not (prof.get(f.key) or "").strip()]
     return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job), uploads=uploads,
+                           missing=missing,
                            note_is_usual=not note and bool(cover.usual(db, job)),
                            tex=bool(tailor.source()), latex=tailor.compiler() is not None,
                            edits=tailor.saved_edits(db, job_id), tailored=tailor.pdf_path(job_id).exists(),
@@ -115,14 +120,21 @@ def fill_form(job_id):
         return redirect(url_for("pages.today"))
     st = formfill.status()
     was_open = st["ready"] and formfill.busy()
+    info = formfill.running_info() if was_open else None
     if not st["ready"]:
         flash(st["why"], "error")
+    elif info and info.get("job") == job_id and not formfill.code_changed_since(float(info.get("started") or 0)):
+        # The window for this job is still open: fill what's still empty there, don't close it
+        formfill.ask_again(job_id)
+        activity.log(db, "apply", f"Form filler asked to fill again: {job['title']} at {job['company']}.")
+        flash("The form window is still open, so it now fills every box that's still empty on its page "
+              "(with your latest Profile and answers). Give it a few seconds.")
     elif was_open and not formfill.stop_running():
         flash("A form window is still open and couldn't be closed. Close it yourself, then press Fill again.", "error")
     else:
         formfill.start(job_id)
         activity.log(db, "apply", f"Form filler opened for {job['title']} at {job['company']}.")
-        flash(("Closed the old form window. " if was_open else "")
+        flash(("Closed the old form window (your sign-in to the job site is kept). " if was_open else "")
               + "A separate browser window is opening with the form. Check every box, then press Submit yourself. "
               "Reload this page after to see what it couldn't fill.")
     return redirect(url_for("pages.apply_job", job_id=job_id))

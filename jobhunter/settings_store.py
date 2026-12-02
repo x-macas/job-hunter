@@ -204,6 +204,8 @@ SETTINGS = [
     Setting("form_ai", "Let Claude fill the form boxes the rules can't", "Applying", "bool", True,
             "Claude only sends answers; the filler checks each one and types it in. Boxes it filled get a "
             "yellow outline. Passwords, consent ticks and ID numbers are never sent to Claude."),
+    Setting("form_tick_consent", "Tick consent boxes too (\"I agree\", \"I acknowledge\")", "Applying", "bool", True,
+            "You still read them before you submit. Off: they're left for you to tick."),
     Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
             "sonnet answers better; haiku is faster and uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
