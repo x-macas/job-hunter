@@ -27,6 +27,9 @@ NOT_FOR_AI = re.compile(
 MAX_BOXES = 30       # questions per Claude call (a bigger page takes more calls)
 MAX_CHOICES = 80     # choices shown per question
 TEXT_MAX, LONG_MAX = 200, 2000
+# Words too wide to pick a choice by themselves: "Engineering" would pick "Aerospace Engineering".
+WIDE_WORDS = {"engineering", "science", "sciences", "technology", "studies", "arts", "commerce", "management",
+              "education", "degree", "general", "program", "programme", "course", "field", "major"}
 
 SYSTEM = """You fill job application forms for one job seeker, a fresh graduate in India.
 You get their facts and a list of form boxes that are still empty. Answer every box you can.
@@ -40,10 +43,13 @@ Rules:
 - Answer truthfully. Eligibility questions (work rights, sponsorship, age, notice period, relocation)
   come from the facts and saved answers. A box asking for today's date gets the date in the facts.
 - "block" tells which part of the form a box is in (like "Work Experience 2" or "Education 1"):
-  answer for that job or school only.
+  answer for that job or school only. "block_has" shows what the site already put in that block
+  (from their resume), so you know which job or school it is. Use it only to find that entry in
+  the facts; if the facts don't have that entry, give "".
 - A box with choices: the value must be copied exactly from its choices. If no choice fits, give "".
 - A box marked "choices load after typing": give the best value and up to 4 other ways a list might
-  spell it (in "alts"), shortest first.
+  spell the same thing (in "alts"), like "B.Tech" for "Bachelor of Technology". Never a wider word:
+  not "Engineering" for "Electronics Engineering", not "Science" for "Computer Science".
 - Tick boxes: "Yes" to tick it only when it's true for this person and part of applying, else "No".
   Never tick marketing or newsletter boxes.
 - Free-text questions ("Why do you want to join us?"): 2 to 4 short sentences in very simple, natural
@@ -96,6 +102,8 @@ def _box_line(f: dict) -> dict:
            "kind": KIND_NAMES.get(f["kind"], f["kind"]), "required": bool(f.get("required"))}
     if (f.get("section") or "").strip():
         out["block"] = f["section"].strip()[:60]
+    if f.get("block_has"):
+        out["block_has"] = {str(k)[:60]: str(v)[:150] for k, v in f["block_has"][:6]}
     opts = [o for o in (f.get("options") or []) if o.strip()][:MAX_CHOICES]
     if opts:
         out["choices"] = opts
@@ -137,7 +145,10 @@ def ask(conn, job, s: dict, boxes: list[dict]) -> dict[str, tuple[str, list[str]
 def to_action(field: dict, value: str, alts: list[str], pick_option) -> dict | None:
     """Turn Claude's answer into a filler action, after checking it fits the box. None if it doesn't."""
     kind, label = field["kind"], " ".join((field.get("label") or "").split())
-    base = {"id": field["id"], "kind": kind, "value": value, "from": "Claude", "label": label, "key": "ai"}
+    base = {"id": field["id"], "kind": kind, "value": value, "from": "Claude", "label": label, "key": "ai",
+            "where": field.get("section") or ""}
+    # other spellings only: a wide word alone ("Engineering") would match a wrong choice
+    alts = [x for x in alts if " ".join(re.sub(r"[^a-z0-9+#]+", " ", x.lower()).split()) not in WIDE_WORDS]
     if kind == "checkbox":           # tick it only on a clear yes
         return base | {"value": "check"} if re.match(r"\s*(yes|true|tick)\b", value, re.I) else None
     if kind == "rich":

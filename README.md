@@ -74,8 +74,8 @@ Playwright (form filling), Gmail over IMAP/SMTP with an app password.
 3. **Fill the form for me** opens the job's form in a separate, empty browser (no saved logins) and fills
    what it knows: my Profile (name, email, phone, links, college, CTC, notice period, country), my saved
    answers (matched even when a form words the question differently), the resume file and the cover note.
-   It never clicks Submit, never ticks "I agree" boxes, never touches password boxes, and never changes
-   a box that already has something in it. Custom drop-downs are only picked when an option really matches.
+   It never clicks Submit and never touches password boxes. Custom drop-downs are only picked when an
+   option really matches, and a pick only counts when the site really shows it as chosen.
 4. Questions it couldn't answer are listed on the Apply page with a box to answer them once, for every form after.
 5. **I applied** puts the job on the Tracker board (Applied, Emailed, Replied, Interview, Offer / Rejected),
    with a note per job and a flag when there's been no reply for a while.
@@ -135,6 +135,15 @@ It never presses Next or Submit. The aim is every box filled; I read them and re
    fills what's still empty in the open window, with my latest Profile and answers, instead of closing it.
    If the window has to restart (another job, or a newer filler), my sign-in to the job site is kept:
    its session cookies are saved in `data/` (owner-only) for that one restart and then deleted.
+5. **What the site filled itself** (Workday reads the resume and makes Work Experience and Education
+   blocks): each block is matched to my jobs by company or job title. In my own blocks the Profile wins:
+   job title, dates, location and role description replace what the resume reader put there. A block that
+   isn't in my Profile (like my school) stays, and Claude fills its empty boxes. A box I change myself is
+   never put back.
+6. **Lists are checked.** A skill or a choice counts only when the site really shows it as picked (Workday
+   shows a pill); if the site doesn't keep a pick, the Apply page says so. Field of Study picks my exact
+   field, or else the closest one with my main subject ("Electronics Engineering"), marked on the Apply page.
+   A wide word alone ("Engineering") never picks anything.
 
 The Apply page warns when the Profile is missing something forms always ask for (like Address line 1 or
 PIN code); nothing can guess those.

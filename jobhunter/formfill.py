@@ -327,9 +327,10 @@ def _pick_option(answer: str, options: list[str]) -> str | None:
         for o in options:
             if re.match(rf"{first.group(1)}\b", o.strip().lower()):
                 return o
-    # "Bachelor's" picks "Bachelor's Degree"; "B.Tech" picks "B.E./B.Tech" (the shortest such option)
+    # "Bachelor's" picks "Bachelor's Degree"; "B.Tech" picks "B.E./B.Tech" (the shortest such option).
+    # A wide word alone picks nothing this way: "Engineering" is not "Aerospace Engineering".
     na = _norm(answer)
-    hits = [o for o in options if na and f" {na} " in f" {_norm(o)} "]
+    hits = [o for o in options if na and na not in formai.WIDE_WORDS and f" {na} " in f" {_norm(o)} "]
     if hits:
         return min(hits, key=len)
     if len(na.split()) <= 4:   # a short answer that holds a whole option: "India (+91)" picks "India"
@@ -387,6 +388,54 @@ LOOSE_EDU = re.compile(r"^\s*(degree|place\s*of\s*(education|study)|school|unive
                        re.I)
 LOOSE_PART = re.compile(r"^\s*(start|end|from|to)(\s*date)?\s*[*✱]?\s*$|^\s*is\s+current\s+(position|job|role)", re.I)
 NOT_LISTED = ["Other", "Others", "Not Listed", "Other - Not Listed", "Other (Not Listed)"]
+
+
+FIELD_FILLER = {"and", "of", "in", "the", "with", "for", "engineering", "science", "studies", "technology",
+                "engg", "eng"}
+
+
+def _field_words(text: str) -> list[str]:
+    """'Electronics & Communications Engineering' -> ['electronic', 'and', 'communication', 'engineering']."""
+    out = []
+    for w in _norm((text or "").replace("&", " and ")).split():
+        if len(w) > 4 and w.endswith("s") and not w.endswith(("ss", "ies")):
+            w = w[:-1]
+        out.append(w)
+    return out
+
+
+def pick_field(value: str, options: list[str]) -> str | None:
+    """Your field of study in a long list. The same words first ('Electronics & Communications Engineering'
+    is 'Electronics and Communication Engineering'); else the closest choice that has your main subject
+    ('Electronics Engineering'); never another subject ('Aerospace Engineering' has none of your words)."""
+    want = _field_words(value)
+    core = [w for w in want if w not in FIELD_FILLER]
+    if not core:
+        return _pick_option(value, options)
+    best, score = None, 0.0
+    for o in options:
+        have = _field_words(o)
+        if have == want:
+            return o
+        theirs = [w for w in have if w not in FIELD_FILLER]
+        if core[0] not in theirs:
+            continue                              # not your main subject
+        sc = len(set(core) & set(theirs)) / len(set(core) | set(theirs)) + \
+            (0.1 if ("engineering" in want) == ("engineering" in have) else 0)
+        if sc > score:
+            best, score = o, sc
+    return best
+
+
+def _field_terms(value: str) -> list[str]:
+    """Searches for a field of study: the whole name, the name without 'Engineering', the main subject."""
+    words = value.replace("&", " and ").split()
+    core = [w for w in words if _norm(w) not in FIELD_FILLER]
+    while words and _norm(words[-1]) in FIELD_FILLER:
+        words = words[:-1]
+    while words and _norm(words[0]) in FIELD_FILLER:
+        words = words[1:]
+    return list(dict.fromkeys(t for t in [value, " ".join(words)] + core[:1] if t.strip()))
 
 
 def _degree_alts(pv: dict) -> list[str]:
@@ -452,16 +501,63 @@ def _block_map(fields: list[dict], prof: dict, pv: dict) -> dict:
     return out
 
 
+def _block_key(sec) -> tuple:
+    return ("edu" if sec.group(1).lower().startswith("edu") else "job", int(sec.group(3)))
+
+
+def _block_contents(fields: list[dict]) -> dict:
+    """What the site already put in each Work Experience / Education block: {(kind, n): [(label, value)]}.
+    (The site's resume reader fills these from your own resume.) Kept in memory only."""
+    out: dict[tuple, list] = {}
+    for f in fields:
+        sec = SECTION.search(f.get("section") or "")
+        if not sec or sec.group(1).lower().startswith(("language", "website")):
+            continue
+        shown = ((f.get("value") or f.get("current") or "").strip() if f.get("filled") else "")
+        if shown and not is_placeholder(shown):
+            out.setdefault(_block_key(sec), []).append((" ".join((f.get("label") or "").split())[:60], shown[:150]))
+    return out
+
+
+def _blocks_wanted(fields: list[dict], prof: dict, base: dict) -> dict:
+    """How many Work Experience / Education blocks the page should end up with: one per job in your Profile
+    (and one for your college), plus the blocks the site filled with things that aren't in your Profile
+    (they stay, so your own jobs need blocks of their own)."""
+    pv = profile_values(prof)
+    contents = _block_contents(fields)
+    extra = {"job": 0, "edu": 0}
+    for (kind, n), mine in _block_map(fields, prof, pv).items():
+        if mine is None and contents.get((kind, n)):
+            extra[kind] += 1
+    return base | {k: base.get(k, 0) + extra[k] for k in extra}
+
+
+NOT_YOURS = object()   # a box in a block that isn't one of your Profile's jobs or your college
+# Inside a block that is one of your jobs (or your college), your Profile wins over what the site's
+# resume reader put there: its job titles, dates and role descriptions are often cut or mixed up.
+BLOCK_WINS = {"title", "company", "location", "from", "to", "desc", "college", "field_of_study", "cgpa",
+              "edu_start_year", "grad_year"}
+JOB_CURRENT = re.compile(r"currently\s+work|current(ly)?\s+(job|role|employ|position)|still\s+work|i\s+work\s+here", re.I)
+
+
+def _same_value(shown: str, value: str, kind: str) -> bool:
+    """Does the box already hold this value? Dates compare as numbers ('6' is '06')."""
+    if kind == "date":
+        return (_digits(shown).lstrip("0") or "0") == (_digits(value).lstrip("0") or "0")
+    return _shows(shown, value, loose=False)
+
+
 def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = None):
     """What goes in a box inside a numbered block ('Work Experience 2', 'Education 1').
     bmap (from _block_map) says which of your jobs a block is for. Returns (value, key) with value None
-    when the Profile doesn't have it, None when the box isn't one we know, or SKIP to leave the box alone."""
+    when the Profile doesn't have it, None when the box isn't one we know, SKIP to leave the box alone,
+    or NOT_YOURS when the block holds something that isn't in your Profile."""
     n = int(sec.group(3))
     block = sec.group(1).lower()
     kind = "edu" if block.startswith("edu") else "job"
     if bmap is not None and (kind, n) in bmap and not block.startswith(("language", "website")):
         if bmap[(kind, n)] is None:
-            return SKIP                   # a block that isn't one of yours (or a second college): left alone
+            return NOT_YOURS              # a block that isn't one of yours (or a second college)
         n = bmap[(kind, n)]
     if block.startswith("language"):
         if n != 1:
@@ -496,7 +592,7 @@ def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = No
         return SKIP                       # no such job in the Profile: leave this block to you
     still_there = not job["to"]
     if key == "current":
-        return ("Yes", key) if still_there else SKIP
+        return ("Yes", key) if still_there else ("No", key)
     if key == "to" and still_there:
         return SKIP
     if key in ("from", "to"):
@@ -507,7 +603,7 @@ def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = No
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
          cover_file=None, cover_done=False, resume_done=False, ask=None, tick_consent=False,
-         resume_shown=False, why=None, context=None) -> tuple[list[dict], list[str], list[str]]:
+         resume_shown=False, why=None, context=None, no_replace=None) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
@@ -518,6 +614,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     resume_shown: your resume's file name is already on this page, so no second copy goes in.
     why: if a dict is given, each box left empty gets the reason, by box id (shown to you on the page).
     context: every box on the page (not only the new ones), to tell which Work Experience block is which job.
+    no_replace: (block, label) of boxes this window already put your Profile into once: if the box shows
+    something else now, that's your own change, and it stays. ("skills", label) the same for the skills box.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     pv["language"] = next((r["answer"] for r in saved or [] if (r["question"] or "").strip().lower() == "language"
@@ -526,7 +624,9 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         pv["first_name"] = pv["first_only"]    # the middle name goes in its own box
     actions, unanswered, left = [], [], []
     why = {} if why is None else why
+    no_replace = no_replace or set()
     bmap = _block_map(context if context is not None else fields, prof, pv)
+    contents = _block_contents(context if context is not None else fields)
     from .profile_store import BY_KEY as PROFILE_FIELDS
     # An upload box that doesn't say what it's for gets the resume, when it's the only such box
     # and nothing else on the page is clearly the resume box.
@@ -566,7 +666,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if kind == "checkbox" and COOKIE.search(label):
             continue                                  # cookie banners and "remember me": not the application
-        if f.get("filled") and kind in ("radio", "checkbox", "rich"):
+        if f.get("filled") and kind in ("radio", "checkbox", "rich") and not (
+                kind == "checkbox" and SECTION.search(f.get("section") or "") and JOB_CURRENT.search(label)):
             continue                                  # already chosen or ticked: never changed
         if kind == "checkbox" and CONSENT.search(label):
             if tick_consent:
@@ -597,6 +698,19 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         got = None
         if value is None and sec:
             got = _section_value(sec, label, prof, pv, bmap)
+            if got is NOT_YOURS:
+                # A block the site filled from your resume that isn't one of your Profile's jobs (or your
+                # college), like your school: what it filled stays; Claude may fill its empty boxes, knowing
+                # what's in the block. An empty extra block is left for you to fill or remove.
+                if f.get("filled") or prefilled or kind == "checkbox":
+                    continue
+                has = contents.get(_block_key(sec))
+                if has and ask is not None:
+                    ask.append(f | {"section": sec.group(0), "block_has": has[:6]})
+                    why[f["id"]] = f"{sec.group(0)} isn't in your Profile, and Claude didn't know this"
+                elif f.get("required"):
+                    why[f["id"]] = f"{sec.group(0)} doesn't match your Profile: fill it or remove that block"
+                continue
             if got is SKIP:
                 continue
             if got is not None:
@@ -650,8 +764,13 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 # else: your number with a 0 or +91 in front, which the filler puts right (apply_actions)
             elif key in PROFILE_WINS and not _shows(shown, value, loose=kind in ("listbutton", "select2")):
                 replace = True                        # your Profile wins (e.g. the name split the way you want)
+            elif got is not None and key in BLOCK_WINS and kind in ("text", "textarea", "date") \
+                    and not _same_value(shown, value, kind):
+                replace = True                        # one of your jobs: its title, dates, role description...
             elif key != "form_skills":
                 continue                              # what the site put there stays
+            if replace and (where, label) in no_replace:
+                continue                              # you changed it after the filler put your Profile in
         if key == "college":
             alts = _school_names(pv)
         if kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
@@ -668,16 +787,22 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         alts = alts or [value]
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
+            if ("skills", label) in no_replace:
+                continue                              # done once in this window: a skill you removed stays out
             have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
             skills = [x.strip() for x in value.split(",") if x.strip() and _skill_key(x) not in have]
             if not skills:
                 continue
             actions.append({"id": f["id"], "kind": "skills", "value": value, "alts": skills, "from": source,
-                            "label": label, "prompt": bool(f.get("prompt"))})
+                            "label": label, "prompt": bool(f.get("prompt")), "where": where, "key": key})
             continue
+        picker = None
+        if key == "field_of_study" and kind in ("combobox", "listbutton", "select2"):
+            alts, picker = _field_terms(value), "field"   # a long list: search by the main subject too
         if kind in ("combobox", "listbutton", "select2"):     # the choices only show up after a click
             actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
-                            "prompt": bool(f.get("prompt")), "key": key, "replace": replace})
+                            "prompt": bool(f.get("prompt")), "key": key, "replace": replace, "picker": picker,
+                            "where": where})
             continue
         if kind in ("select", "radio"):
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
@@ -689,11 +814,17 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                 continue
             value = option
         elif kind == "checkbox":
-            if not re.match(r"\s*yes\b", value, re.I):
+            yes = bool(re.match(r"\s*yes\b", value, re.I))
+            if key == "current" and f.get("filled") and not yes:
+                if (where, label) in no_replace:
+                    continue                          # you ticked it again yourself
+                value, replace = "uncheck", True      # the site ticked "I currently work here", your Profile has an end date
+            elif not yes or f.get("filled"):
                 continue
-            value = "check"
+            else:
+                value = "check"
         actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label, "key": key,
-                        "replace": replace})
+                        "replace": replace, "where": where})
     return actions, list(dict.fromkeys(unanswered)), list(dict.fromkeys(left))
 
 
@@ -969,7 +1100,8 @@ READ_FIELDS_JS = r"""
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
               current: kind === 'listbutton' ? shown : prompt ? picks : '', filled, section: sectionOf(el), prompt,
               // what's in the box now (used only in memory, to compare with your Profile; never saved)
-              value: ['text', 'textarea', 'combobox', 'date'].includes(kind) ? (el.value || '').slice(0, 120) : '',
+              value: ['text', 'textarea', 'combobox', 'date'].includes(kind)
+                ? (el.value || '').slice(0, kind === 'textarea' ? 2000 : 150) : '',
               auto: auto.slice(0, 80), role, itype: (el.getAttribute('type') || '').toLowerCase(),
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
@@ -985,7 +1117,6 @@ PICK_JS = r"""
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
                         getComputedStyle(el).visibility !== 'hidden';
-  const seen = new Set(), out = [];
   // querySelectorAll that also looks inside web components (their "shadow roots")
   const deep = sel => {
     const found = [...document.querySelectorAll(sel)];
@@ -994,60 +1125,288 @@ PICK_JS = r"""
     walk(document);
     return found;
   };
+  // Choices already made (Workday's pills): never offered, clicking one could remove it
   const PICKED = '[data-automation-id="selectedItemList"], [data-automation-id="selectedItem"]';
-  const add = (el, t) => {
-    if (!el || seen.has(el) || !visible(el) || el.closest(PICKED)) return;   // an existing pick: clicking could remove it
-    t = (t || text(el)).trim();
-    if (!t || t.length > 150) return;
-    seen.add(el);
-    const id = prefix + out.length;
-    el.setAttribute('data-jh-opt', id);
-    out.push({id, text: t});
+  // An open list. Workday draws it in a layer at the end of the page; a list another box left open
+  // can still be there too, so when an open layer has choices, only its choices count.
+  const OPEN = '[data-popper-placement], [visibility="opened"], [data-automation-id="activeListContainer"]';
+  const NONE = /^no (items|results?|matches|options)( found)?\.?$/i;
+  const words = el => (el.getAttribute('data-automation-label') || text(el)).replace(/\s+/g, ' ').trim();
+  const isOn = row => row.getAttribute('aria-selected') === 'true' || row.getAttribute('aria-checked') === 'true' ||
+    !!row.querySelector('input[type=checkbox]:checked, input[type=radio]:checked, [aria-checked="true"], [aria-selected="true"]');
+  // The part of a choice a person clicks: its words, not the empty end of a wide row
+  const wordsOf = (row, t) => {
+    let el = row.matches('[data-automation-label]') ? row : (row.querySelector('[data-automation-label]') || row);
+    if (!visible(el)) el = row;
+    for (const d of el.querySelectorAll('*')) if (el.contains(d) && visible(d) && text(d) === t) el = d;
+    return el;
   };
-  deep('[role="option"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]')
-    .forEach(el => { if (!el.matches('.select2-results__message, .loading-results')) add(el, el.getAttribute('data-automation-label') || ''); });
-  // Select2 lists ("Searching...", "No results found" and group headings are not choices)
-  deep('.select2-container--open .select2-results__option')
-    .forEach(el => { if (!el.matches('.select2-results__message, .loading-results, [role="group"], [aria-disabled="true"]')) add(el); });
-  deep('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
-    const row = cb.closest('[role="option"], li, [data-automation-label]') || (cb.parentElement && cb.parentElement.parentElement);
-    if (row && [...seen].some(x => x.contains(cb))) return;     // its row is already a choice
-    add(row && visible(row) ? row : cb, row ? (row.getAttribute('data-automation-label') || text(row)) : '');
+  const rows = [], out = [];
+  let none = false;
+  const add = (row, t, target) => {
+    t = (t || '').trim();
+    if (!t || t.length > 150) return;
+    if (NONE.test(t)) { none = true; return; }        // "No Items.": the search found nothing
+    rows.push(row);
+    const id = prefix + out.length;
+    target.setAttribute('data-jh-opt', id);
+    const tick = row.querySelector('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]');
+    if (tick) tick.setAttribute('data-jh-optbox', id);
+    out.push({id, text: t, selected: isOn(row), open: !!row.closest(OPEN)});
+  };
+  deep('[role="option"], [data-automation-id="menuItem"], [data-automation-id="promptLeafNode"], ' +
+       '[data-automation-id="promptOption"]').forEach(el => {
+    if (!visible(el) || el.closest(PICKED) || el.getAttribute('aria-disabled') === 'true' ||
+        el.matches('.select2-results__message, .loading-results')) return;
+    if (rows.some(r => r.contains(el))) return;          // a part of a choice that is already listed
+    const le = el.matches('[data-automation-label]') ? el : el.querySelector('[data-automation-label]');
+    const t = le ? words(le) : text(el);
+    add(el, t, wordsOf(el, t));
   });
-  return out;
+  // Select2 lists ("Searching...", "No results found" and group headings are not choices)
+  deep('.select2-container--open .select2-results__option').forEach(el => {
+    if (el.matches('.select2-results__message, .loading-results, [role="group"], [aria-disabled="true"]')) return;
+    if (visible(el) && !rows.some(r => r.contains(el))) add(el, text(el), el);
+  });
+  // Result rows that are tick boxes (Workday's skills list on some sites)
+  deep('[data-automation-id="checkboxPanel"], [role="listbox"] input[type=checkbox]').forEach(cb => {
+    if (cb.closest(PICKED) || rows.some(r => r.contains(cb))) return;     // its row is already a choice
+    const row = cb.closest('[role="option"], li, [data-automation-label]') || (cb.parentElement && cb.parentElement.parentElement);
+    if (!row || !visible(row)) return;
+    const t = (row.getAttribute('data-automation-label') || text(row)).replace(/\s+/g, ' ').trim();
+    add(row, t, wordsOf(row, t));
+  });
+  const opened = out.filter(o => o.open);
+  return {opts: (opened.length ? opened : out).map(o => ({id: o.id, text: o.text, selected: o.selected})), none};
 }"""
 _pick_round = [0]
 LAST_PICK = [""]   # the text of the choice clicked last (what really went into a drop-down)
+LAST_NONE = [False]   # the open list said "No Items." the last time we looked
+LAST_FAIL = [""]      # why the last pick failed: "not found" in the list, or "not kept" by the site
+LAST_SEEN = [0]       # how many choices showed up when the last pick found no match
 # Choices seen for questions that found no match: saved in the layout file so the filler can learn them.
 NO_MATCH: list[dict] = []
+
+# What a drop-down shows as chosen right now: the pills next to it (Workday), the words on a button
+# drop-down, and every Workday pill on the page. Used to check that a click on a choice really took.
+PICKS_JS = r"""
+el => {
+  const text = e => (e ? (e.innerText || e.textContent || '') : '').replace(/\s+/g, ' ').trim();
+  const words = e => { const l = e.matches('[data-automation-label]') ? e : e.querySelector('[data-automation-label]');
+                       return (l ? l.getAttribute('data-automation-label') : text(e)).replace(/\s+/g, ' ').trim(); };
+  const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"], [role=combobox]';
+  const OPEN = '[data-popper-placement], [visibility="opened"], [data-automation-id="activeListContainer"]';
+  // a box of another question (not one inside the open list of choices, and not a hidden one)
+  const other = x => x !== el && !el.contains(x) && !x.contains(el) && !!(x.offsetWidth || x.offsetHeight) &&
+    !x.closest(OPEN + ', [role="listbox"], [role="option"], [data-jh-opt], [data-automation-id="checkboxPanel"]') &&
+    !x.hasAttribute('data-jh-optbox') && !(x.parentElement && x.parentElement.closest('[data-jh-opt]'));
+  let c = el;                 // the box's own area: climb while no other question's box is inside
+  for (let i = 0; i < 6 && c.parentElement; i++) {
+    const p = c.parentElement;
+    if ([...p.querySelectorAll(BOXES)].some(other)) break;
+    c = p;
+  }
+  const pills = [...c.querySelectorAll('[data-automation-id="selectedItem"], li, [role="option"]')]
+    .filter(p => !p.closest(OPEN)).map(words);
+  const everywhere = [...document.querySelectorAll('[data-automation-id="selectedItem"]')].map(words);
+  const typed = el.matches('input, textarea');
+  return {pills, everywhere, own: typed ? '' : text(el), label: typed ? '' : (el.getAttribute('aria-label') || ''),
+          workday: !!(c.querySelector('[data-automation-id="selectedItemList"]') ||
+                      el.closest('[data-automation-id="multiSelectContainer"]'))};
+}"""
+
+# Where a choice stands after a click: gone (its list closed), on (ticked or selected), or still there.
+OPT_STATE_JS = """id => {
+  const e = document.querySelector(`[data-jh-opt="${id}"]`);
+  if (!e || !e.isConnected || !(e.offsetWidth || e.offsetHeight || e.getClientRects().length)) return 'gone';
+  const row = e.closest('[role="option"], [data-automation-id="menuItem"]') || e;
+  return row.getAttribute('aria-selected') === 'true' || row.getAttribute('aria-checked') === 'true' ||
+         !!row.querySelector('input:checked, [aria-checked="true"], [aria-selected="true"]') ? 'on' : 'there';
+}"""
+
+# A full press on a choice's words (pointer down, mouse down, up, click), for lists that ignore a plain click.
+PRESS_JS = """id => {
+  const e = document.querySelector(`[data-jh-opt="${id}"]`);
+  if (!e) return false;
+  const r = e.getBoundingClientRect();
+  const o = {bubbles: true, cancelable: true, composed: true, view: window, button: 0,
+             clientX: r.left + Math.min(r.width / 2, 20), clientY: r.top + r.height / 2};
+  for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
+    e.dispatchEvent(t.startsWith('pointer') && window.PointerEvent ? new PointerEvent(t, o) : new MouseEvent(t, o));
+  return true;
+}"""
+
+# The shape of a choice that didn't take (tag names and Workday names only, never any text), for the
+# layout file, so the next fix can be made for the real page.
+SHAPE_JS = """id => {
+  const e = document.querySelector(`[data-jh-opt="${id}"]`);
+  if (!e) return 'gone';
+  const d = n => n.tagName.toLowerCase() + ['role', 'data-automation-id', 'aria-selected', 'aria-checked', 'type']
+    .filter(a => n.getAttribute(a)).map(a => `[${a}=${n.getAttribute(a)}]`).join('');
+  const up = [];
+  for (let n = e, i = 0; n && i < 7; n = n.parentElement, i++) up.push(d(n));
+  const row = e.closest('[role="option"], [data-automation-id="menuItem"]') || e.parentElement || e;
+  return (up.join(' < ') + ' || row: ' + [...row.querySelectorAll('*')].slice(0, 14).map(d).join(' ')).slice(0, 700);
+}"""
+
+# Is a list open somewhere (one another box may have left open)?
+OPEN_LIST_JS = """() => [...document.querySelectorAll('[data-popper-placement], [visibility="opened"], ' +
+    '[data-automation-id="activeListContainer"], [role="listbox"]')]
+  .some(e => e.getAttribute('data-automation-id') !== 'selectedItemList' &&
+             !e.closest('[data-automation-id="selectedItemList"]') && !!(e.offsetWidth || e.offsetHeight))"""
+
+# The box to type into: the box itself, or the search box Workday puts in its place after a click.
+TYPE_TARGET_JS = """id => {
+  let a = document.activeElement;
+  while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+  const box = document.querySelector(`[data-jh="${id}"]`);
+  const ok = e => !!e && e.tagName === 'INPUT' && !e.disabled && !e.readOnly && !!(e.offsetWidth || e.offsetHeight);
+  const wrap = box && box.closest('[data-automation-id="multiSelectContainer"], [data-automation-id^="formField-"]');
+  if (ok(a) && a !== box && (!ok(box) || (wrap && wrap.contains(a)))) { a.setAttribute('data-jh-type', id); return 'active'; }
+  return 'box';
+}"""
 
 
 def _choices(frame) -> list[dict]:
     _pick_round[0] += 1
     try:
-        return frame.evaluate(PICK_JS, f"o{_pick_round[0]}x")
+        got = frame.evaluate(PICK_JS, f"o{_pick_round[0]}x")
     except Exception:
+        LAST_NONE[0] = False
         return []
+    LAST_NONE[0] = bool(got.get("none"))
+    return got.get("opts") or []
 
 
-def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None) -> bool:
+def _box_picks(frame, box) -> dict | None:
+    """What the drop-down shows as chosen now (see PICKS_JS), or None if the box is gone."""
+    try:
+        return box.evaluate(PICKS_JS, timeout=1500)
+    except Exception:
+        return None
+
+
+def _took(frame, opt_id: str, pick: str, before: dict | None, verify) -> bool:
+    """Did the click on a choice really take? A pill with its name showed up, its row is ticked, the
+    button shows it, or (on a simple list) the list closed. On Workday only a pill or a tick counts."""
+    try:
+        state = frame.evaluate(OPT_STATE_JS, opt_id)
+    except Exception:
+        state = "gone"
+    if state == "on":
+        return True
+    after = verify() if verify else None
+    if before is not None and after is not None:
+        want = _norm(pick)
+        count = lambda s: sum(_norm(p) == want for p in s["pills"]) + sum(_norm(p) == want for p in s["everywhere"])
+        if count(after) > count(before) or (after["own"] and _norm(after["own"]) == want) or \
+                (after["label"] and want and f" {want} " in f" {_norm(after['label'])} "):
+            return True
+        if before.get("workday"):
+            return False                          # Workday shows a pill for every real pick
+        if before["own"] and is_placeholder(before["own"]) and is_placeholder(after["own"]):
+            return False                          # the drop-down still says "Select One": nothing went in
+    return state == "gone"
+
+
+def _took_soon(frame, opt_id: str, pick: str, before, verify, wait_ms: int = 1200) -> bool:
+    waited = 0
+    while True:
+        if _took(frame, opt_id, pick, before, verify):
+            return True
+        if waited >= wait_ms:
+            return False
+        frame.wait_for_timeout(300)
+        waited += 300
+
+
+def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
+    """Click a choice on its words and check the site really took it. If it didn't: tick the row's own
+    tick box, then try a full press. Stops as soon as it took, because a second click could undo a pick.
+    None: the choice was a group that opened its own list (look again for the real choice there)."""
+    before = verify() if verify else None
+    frame.locator(f'[data-jh-opt="{cand["id"]}"]').first.click(timeout=3000)
+    if verify is None:
+        return True
+    if _took_soon(frame, cand["id"], pick, before, verify):
+        return True
+    try:
+        gone = frame.evaluate(OPT_STATE_JS, cand["id"]) == "gone"
+    except Exception:
+        gone = True
+    if gone and before is not None and before.get("workday"):
+        return None                  # a group ("Job Board >") opened its own list, or the list closed
+    tick = frame.locator(f'[data-jh-optbox="{cand["id"]}"]').first
+    if tick.count():
+        try:
+            tick.click(timeout=1500)
+        except Exception:
+            tick.dispatch_event("click")
+        if _took_soon(frame, cand["id"], pick, before, verify):
+            return True
+    frame.evaluate(NO_SUBMIT_JS)
+    frame.evaluate(PRESS_JS, cand["id"])
+    return _took_soon(frame, cand["id"], pick, before, verify)
+
+
+def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None) -> bool:
     """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
-    choices to show up (search results can be slow). Returns True if one was clicked."""
+    choices to show up (search results can be slow). With verify (what the box shows as chosen),
+    a click only counts when the site really took it. Returns True if a choice went in."""
     waited = 0
     while True:
         cands = _choices(frame)
         texts = [c["text"] for c in cands]
         picks = [picker(texts)] if picker else [_pick_option(a, texts) for a in alts]
-        for pick in picks:
-            if pick is not None:
-                frame.locator(f'[data-jh-opt="{cands[texts.index(pick)]["id"]}"]').first.click(timeout=3000)
+        pick = next((p for p in picks if p is not None), None)
+        if pick is not None:
+            cand = cands[texts.index(pick)]
+            if cand.get("selected"):                 # already chosen: clicking it again would undo it
                 LAST_PICK[0] = pick
                 return True
-        if waited >= wait_ms:
+            try:
+                took = _click_choice(frame, cand, pick, verify)
+            except Exception:
+                took = None                          # the list changed under the click: look again
+            if took:
+                LAST_PICK[0] = pick
+                return True
+            if took is False:
+                try:
+                    shape = frame.evaluate(SHAPE_JS, cand["id"])
+                except Exception:
+                    shape = ""
+                NO_MATCH.append({"wanted": alts[:4], "choices": [pick], "not_kept": shape})
+                LAST_FAIL[0], LAST_SEEN[0] = "not kept", len(texts)
+                return False
+        if waited >= wait_ms or (LAST_NONE[0] and waited >= 2000):
             NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
+            LAST_FAIL[0], LAST_SEEN[0] = "not found", len(texts)
             return False
         frame.wait_for_timeout(500)
         waited += 500
+
+
+def _close_lists(frame) -> None:
+    """Close a list another box left open (Escape), so its choices never mix with the next box's."""
+    try:
+        if frame.evaluate(OPEN_LIST_JS):
+            frame.page.keyboard.press("Escape")
+            frame.wait_for_timeout(250)
+    except Exception:
+        pass
+
+
+def _typing_target(frame, box, box_id: str | None):
+    """The box to type a search into: the box, or the search box the site swapped in after the click."""
+    if not box_id:
+        return box
+    try:
+        if frame.evaluate(TYPE_TARGET_JS, box_id) == "active":
+            return frame.locator(f'[data-jh-type="{box_id}"]').first
+    except Exception:
+        pass
+    return box
 
 
 def _count_choices(frame) -> int:
@@ -1063,21 +1422,39 @@ NO_SUBMIT_JS = """() => {
 }"""
 
 
-def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None) -> bool:
+def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None, box_id: str | None = None) -> bool:
     """A custom drop-down you type into: type the answer, then click an option only if its text
     really matches. Workday's search boxes show choices only after Enter (enter_ok); Enter is
     pressed only there, with form submits blocked. If nothing matches, the box is cleared."""
+    verify = lambda: _box_picks(frame, box)
+    # A search box (Workday) is typed into without a click first: a click can open its A-to-Z list, and
+    # then Enter doesn't search. If the first search shows nothing at all, it's tried once with a click,
+    # and the way that showed something is kept for the other spellings.
+    mode = None if enter_ok else "click"
     for value in alts:
-        box.click(timeout=3000)
-        box.fill(value[:60], timeout=3000)
-        frame.wait_for_timeout(600)
-        if enter_ok:                                  # Workday searches only after Enter
-            frame.evaluate(NO_SUBMIT_JS)
-            box.press("Enter")
-        if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0, picker=picker):
-            return True
-        box.fill("", timeout=2000)
-    box.press("Escape")
+        for how in ([mode] if mode else ["type", "click"]):
+            _close_lists(frame)
+            if how == "type":
+                box.focus(timeout=2000)
+            else:
+                try:
+                    box.click(timeout=3000)
+                except Exception:
+                    box.focus(timeout=2000)
+            field = _typing_target(frame, box, box_id)
+            field.fill(value[:60], timeout=3000)
+            frame.wait_for_timeout(600)
+            if enter_ok:                              # Workday searches only after Enter
+                frame.evaluate(NO_SUBMIT_JS)
+                field.press("Enter")
+            if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0, picker=picker, verify=verify):
+                return True
+            field.fill("", timeout=2000)
+            if LAST_NONE[0] or LAST_SEEN[0]:          # it searched (found nothing that fits): keep this way
+                mode = mode or how
+                break
+        mode = mode or "type"
+    _close_lists(frame)
     return False
 
 
@@ -1139,37 +1516,60 @@ def pick_school(names: list[str], options: list[str]) -> str | None:
 
 
 def _skill_terms(skill: str) -> list[str]:
-    """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words)."""
+    """What to search for: the skill, then a simpler name ('React.js' -> 'React', long names -> 2 words).
+    Some sites' search turns '+' into a space ('C++' finds 'C'), so 'C++' is also searched as 'C%2B%2B'
+    (which such a site reads as 'C++'); only the real 'C++' is ever picked from what comes back."""
     simpler = re.sub(r"\.?js$", "", skill.strip(), flags=re.I).strip()
     if simpler == skill.strip() and len(skill.split()) > 2:
         simpler = " ".join(skill.split()[:2])
-    return [skill] + ([simpler] if simpler and simpler != skill.strip() else [])
+    terms = [skill] + ([simpler] if simpler and simpler != skill.strip() else [])
+    if "+" in skill:
+        terms.append(skill.strip().replace("+", "%2B"))
+    return terms
 
 
-def _add_skills(frame, box, skills: list[str], enter_ok: bool) -> tuple[list[str], list[str]]:
-    """Workday's skills box: type a skill, (Enter,) pick it from the list; one by one."""
+def _add_skills(frame, box, skills: list[str], enter_ok: bool,
+                box_id: str | None = None, refused: list | None = None) -> tuple[list[str], list[str]]:
+    """Workday's skills box: type a skill, (Enter,) pick it from the list; one by one. A skill counts as
+    added only when its pill really shows up next to the box. Skills their list has but the site didn't
+    keep go into 'refused' (when a list is given) instead of the not-found list."""
     added, not_found = [], []
-    for skill in skills[:80]:
-        try:
-            ok = False
-            for term in _skill_terms(skill):
-                box.fill(term[:60], timeout=3000)
-                frame.wait_for_timeout(500)
-                if enter_ok:
-                    frame.evaluate(NO_SUBMIT_JS)
-                    box.press("Enter")
-                if _choose(frame, [skill], wait_ms=3000 if enter_ok else 0,
-                           picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_terms(sk))):
-                    ok = True
-                    break
-            (added if ok else not_found).append(skill)
-        except Exception:
-            not_found.append(skill)
+    verify = lambda: _box_picks(frame, box)
+    _close_lists(frame)
     try:
-        box.fill("", timeout=2000)
-        box.press("Escape")
+        box.focus(timeout=3000)          # no click: typing and Enter is how this search works
     except Exception:
         pass
+    field = _typing_target(frame, box, box_id)
+    for skill in skills[:80]:
+        ok, why = False, ""
+        for attempt in (1, 2):                     # a second go only if the box was drawn again mid-way
+            try:
+                for term in _skill_terms(skill):
+                    field.fill(term[:60], timeout=3000)
+                    frame.wait_for_timeout(500)
+                    if enter_ok:
+                        frame.evaluate(NO_SUBMIT_JS)
+                        field.press("Enter")
+                    if _choose(frame, [skill], wait_ms=3000 if enter_ok else 0, verify=verify,
+                               picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_terms(sk))):
+                        ok = True
+                        break
+                    why = why or LAST_FAIL[0]
+                break
+            except Exception:
+                field = _typing_target(frame, box, box_id)
+        if ok:
+            added.append(skill)
+        elif why == "not kept" and refused is not None:
+            refused.append(skill)
+        else:
+            not_found.append(skill)
+    try:
+        field.fill("", timeout=2000)
+    except Exception:
+        pass
+    _close_lists(frame)
     return added, not_found
 
 
@@ -1185,43 +1585,69 @@ ADD_JS = r"""
     return /work\s*experience|employment/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' :
            /^\s*languages?\b/i.test(t) ? 'lang' : /^\s*websites?\b/i.test(t) ? 'web' : '';
   };
+  // A heading that says nothing about the section: a date's own parts ("From", "To (Actual or Expected)")
+  const minor = t => !t || /^(from|to|start|end|dates?|month|year)\b/i.test(t);
+  const named = el => { const by = el.getAttribute('aria-labelledby');
+    return (by ? by.split(/\s+/).map(id => text(document.getElementById(id))).join(' ') : '') ||
+           el.getAttribute('aria-label') || ''; };
   const out = [];
   for (const b of document.querySelectorAll('button')) {
     const t = text(b), al = b.getAttribute('aria-label') || '';
     if (!visible(b) || b.disabled || !(/^add(\s+another)?$/i.test(t) || /^add\b/i.test(al))) continue;
     if (b.type === 'submit' && b.form) continue;
     let kind = kindOf(al);
-    for (let p = b.parentElement, i = 0; !kind && p && i < 6; i++, p = p.parentElement) {
-      const before = [...p.querySelectorAll(HEAD)].filter(h => h.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-      if (before.length) { kind = kindOf(text(before[before.length - 1])); break; }
+    for (let p = b.parentElement, i = 0; !kind && p && i < 8; i++, p = p.parentElement) {
+      const nm = named(p);
+      if (nm && kindOf(nm)) { kind = kindOf(nm); break; }       // the section's own name
+      const before = [...p.querySelectorAll(HEAD)].filter(h => h.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+        .map(text).filter(h => !minor(h));
+      if (before.length) { kind = kindOf(before[before.length - 1]); break; }
     }
     if (!kind) continue;
     b.setAttribute('data-jh-add', kind);
     out.push({kind, label: (t + ' ' + al).trim().slice(0, 80)});
   }
-  const heads = [...document.querySelectorAll(HEAD)].map(text);
-  const count = re => heads.filter(h => re.test(h)).length;
-  return {buttons: out, job: count(/work\s*experience\s*\d+/i), edu: count(/education\s*\d+/i),
-          lang: count(/languages?\s*\d+/i), web: count(/websites?\s*\d+/i)};
+  // The blocks already there, by their titles ("Work Experience 2"), wherever the page puts the title:
+  // a heading, a plain line of text, or the name a block's area is given (aria-labelledby).
+  const BLOCK = /^(work\s*experience|employment(?:\s*history)?|experience|education|languages?|websites?)\s*(\d+)$/i;
+  const nums = {job: new Set(), edu: new Set(), lang: new Set(), web: new Set()};
+  const note = t => { const m = (t || '').replace(/\s+/g, ' ').trim().match(BLOCK);
+                      if (!m) return;
+                      const k = /experience|employment/i.test(m[1]) ? 'job' : kindOf(m[1]);
+                      if (k) nums[k].add(m[2]); };
+  for (const el of document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], legend, label, div, span, p')) {
+    if (el.children.length > 2 || (el.textContent || '').length > 40 || !visible(el)) continue;
+    note(text(el));
+  }
+  document.querySelectorAll('[aria-labelledby], [role=group][aria-label]').forEach(el => note(named(el)));
+  return {buttons: out, job: nums.job.size, edu: nums.edu.size, lang: nums.lang.size, web: nums.web.size};
 }"""
 
+_ADD_SEEN: dict = {}   # blocks seen at the last look, per frame and kind (see add_blocks)
 
-def add_blocks(frame, want: dict, clicks: dict) -> list[str]:
+
+def add_blocks(frame, want: dict, clicks: dict, seen: dict | None = None) -> list[str]:
     """Press Workday's Add button under Work Experience / Education / Languages / Websites until there's
     a block for each job, the college, English and your links. One press per kind per look; never more
-    than 'want' presses."""
+    than 'want' presses. A press waits until the page has stopped changing: the blocks the site makes
+    from your resume can show up a moment after the Add buttons, and they count too."""
+    seen = _ADD_SEEN if seen is None else seen
     try:
         info = frame.evaluate(ADD_JS)
     except Exception:
         return []
     pressed = []
     for kind in ("job", "edu", "lang", "web"):
+        key = (id(frame), kind)
         have_button = any(b["kind"] == kind for b in info["buttons"])
-        if have_button and info[kind] < want.get(kind, 0) and clicks.get(kind, 0) < want.get(kind, 0):
+        steady = seen.get(key) == (info[kind], have_button)    # the same as at the last look (a new step isn't)
+        seen[key] = (info[kind], have_button)
+        if steady and have_button and info[kind] < want.get(kind, 0) and clicks.get(kind, 0) < want.get(kind, 0):
             try:
                 frame.evaluate(NO_SUBMIT_JS)
                 frame.locator(f'[data-jh-add="{kind}"]').first.click(timeout=3000)
                 clicks[kind] = clicks.get(kind, 0) + 1
+                seen[key] = (info[kind] + 1, True)   # the block this press adds
                 pressed.append(kind)
                 frame.wait_for_timeout(1200)
             except Exception:
@@ -1288,11 +1714,12 @@ def _upload_took(frame, box, name: str, wait_s: float = 15) -> bool:
 
 def _listbutton(frame, box, alts: list[str], picker=None) -> bool:
     """A drop-down that is a button: open it, click the matching option, or close it again."""
+    _close_lists(frame)
     frame.evaluate(NO_SUBMIT_JS)
     box.click(timeout=3000)
-    if _choose(frame, alts, wait_ms=1500, picker=picker):
+    if _choose(frame, alts, wait_ms=1500, picker=picker, verify=lambda: _box_picks(frame, box)):
         return True
-    box.press("Escape")
+    frame.page.keyboard.press("Escape")
     return False
 
 
@@ -1306,13 +1733,14 @@ def _select2(frame, box, alts: list[str], search: list[str], picker=None) -> boo
     except Exception:          # a cookie banner or header still covers it: open it with the keyboard
         box.focus(timeout=2000)
         box.press("Space")
-    if _choose(frame, alts, wait_ms=2000, picker=picker):
+    verify = lambda: _box_picks(frame, box)
+    if _choose(frame, alts, wait_ms=2000, picker=picker, verify=verify):
         return True
     field = frame.locator(".select2-container--open .select2-search__field").first
     if field.count():
         for value in search:
             field.fill(value[:60], timeout=2000)
-            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker):
+            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker, verify=verify):
                 return True
         field.fill("", timeout=2000)
     frame.page.keyboard.press("Escape")
@@ -1432,7 +1860,7 @@ PANEL_JS = """(info) => {
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
     """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
     if a["kind"] == "combobox":
-        return _combobox(frame, box, search, enter_ok=bool(a.get("prompt")), picker=picker)
+        return _combobox(frame, box, search, enter_ok=bool(a.get("prompt")), picker=picker, box_id=a.get("id"))
     if a["kind"] == "select2":
         return _select2(frame, box, alts, search, picker=picker)
     return _listbutton(frame, box, alts, picker=picker)
@@ -1467,18 +1895,29 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     ok = _open_and_pick(frame, a, box, names, terms, picker)
                     if not ok:                               # not in their list: pick "Other" / "Not Listed"
                         ok = _open_and_pick(frame, a, box, NOT_LISTED, NOT_LISTED)
+                elif a.get("picker") == "field":             # field of study: the same subject, never another
+                    ok = _open_and_pick(frame, a, box, alts, alts, lambda texts, v=a["value"]: pick_field(v, texts))
                 else:
                     ok = _open_and_pick(frame, a, box, alts, alts)
                 if ok:
                     done += 1
                     a["picked"] = LAST_PICK[0]
+                    if a.get("picker") == "field" and _field_words(LAST_PICK[0]) != _field_words(a["value"]):
+                        a["approx"] = True                   # the closest choice in their list
                 else:
                     missed.append(a["label"])
                 continue
             if a["kind"] == "skills":
+                refused = []
                 added, not_found = _add_skills(frame, frame.locator(f'[data-jh="{a["id"]}"]'), a["alts"],
-                                               enter_ok=bool(a.get("prompt")))
+                                               enter_ok=bool(a.get("prompt")), box_id=a["id"], refused=refused)
+                a["picked"] = ", ".join(added)              # only the skills that really went in
                 done += 1 if added else 0
+                if not added:
+                    missed.append(a["label"])
+                if refused:
+                    missed.append(f"{a['label']} (the site didn't keep these picks, add them yourself: "
+                                  f"{', '.join(refused[:8])})")
                 if not_found:
                     missed.append(f"{a['label']} (not in their list: {', '.join(not_found[:8])})")
                 continue
@@ -1495,6 +1934,8 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                         raise RuntimeError("file not attached")
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
+                elif a["kind"] == "checkbox" and a["value"] == "uncheck":
+                    box.uncheck(timeout=3000)
                 elif a["kind"] == "checkbox":
                     _tick(box)
                 elif a["kind"] == "rich":                    # a rich-text editor, not a plain box
@@ -1516,15 +1957,18 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                         if after is not None and _same_phone_with_prefix(after, a["value"]):
                             missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
                             continue
+                elif a["kind"] == "date" and (a.get("replace") or not box.input_value(timeout=2000).strip()):
+                    # Date parts want real key presses. No click: Workday lays a cover over these boxes,
+                    # so focus the box itself and type (after clearing what the site put there).
+                    box.focus(timeout=3000)
+                    if a.get("replace"):
+                        box.press("Control+a")
+                        box.press("Backspace")
+                    box.press_sequentially(a["value"], delay=80, timeout=5000)
                 elif a.get("replace"):                      # your Profile wins over what the site put there
                     box.fill(a["value"], timeout=3000)
                 elif box.input_value(timeout=2000).strip():   # never overwrite what's there
                     pass
-                elif a["kind"] == "date":
-                    # Date parts want real key presses. No click: Workday lays a cover over these boxes,
-                    # so focus the box itself and type.
-                    box.focus(timeout=3000)
-                    box.press_sequentially(a["value"], delay=80, timeout=5000)
                 else:
                     box.fill(a["value"], timeout=3000)
             done += 1
@@ -1545,13 +1989,31 @@ def form_url(job) -> str:
     return url
 
 
+def _open(page, url: str) -> None:
+    """Open the job's form. If the site sends the window on to another address while it opens (a sign-in
+    step, a redirect), carry on with whatever opened; only if nothing opened at all, try the link once more.
+    It never fails: the window stays open for you either way."""
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    except Exception:
+        page.wait_for_timeout(3000)
+        if (page.url or "about:blank") == "about:blank":
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception:
+                pass
+
+
 def _typed_entry(a: dict, f: dict) -> dict:
     """One line for the Apply page's 'what went into each box' list. Only what the filler put in."""
     value = a.get("file_name") if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
         a.get("picked") or (", ".join(a["alts"][:12]) if a["kind"] == "skills" else a.get("value"))
-    how = a.get("from") or ""
+    if a.get("value") == "uncheck":
+        value = "unticked"
+    how = (a.get("from") or "") + (" (replaced what the site had)" if a.get("replace") else "") + \
+        (" (the closest choice in their list)" if a.get("approx") else "")
     return {"label": " ".join((a.get("label") or "").split())[:120], "section": (f.get("section") or "")[:40],
-            "value": str(value or "")[:200], "from": how + (" (replaced what the site had)" if a.get("replace") else "")}
+            "value": str(value or "")[:200], "from": how}
 
 
 def _ai_key(f: dict) -> tuple:
@@ -1598,7 +2060,7 @@ def run(job_id: int) -> str:
             ctx.route("**/*", ROUTE)
         _restore_session(ctx)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        _open(page, url)
         try:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
@@ -1620,10 +2082,12 @@ def run(job_id: int) -> str:
         ai_filled, ai_problem = [], [""]
         state = {"pending_since": None, "swept": True}
         # How many Work Experience / Education / Languages / Websites blocks to add on Workday-style forms
-        want_blocks = {"job": sum(1 for n in range(1, 4) if (prof.get(f"job{n}_title") or "").strip()),
+        want_blocks = {"job": sum(1 for n in range(1, JOBS + 1) if (prof.get(f"job{n}_title") or "").strip()),
                        "edu": 1 if (prof.get("college") or "").strip() else 0, "lang": 1,
                        "web": sum(1 for k in ("github_url", "portfolio_url") if (prof.get(k) or "").strip())}
-        block_clicks = {}
+        want_here: dict = {}       # per frame: also room for the blocks the site filled with other things
+        block_clicks, block_seen = {}, {}
+        no_replace: set = set()    # boxes this window already put your Profile into once (see plan)
 
         def keep(fid, fields, actions, un, missed, page_url):
             """Write down how each box went (for the Apply page and the layout file)."""
@@ -1669,9 +2133,10 @@ def run(job_id: int) -> str:
                 for fi, frame in enumerate(pg.frames):   # some forms sit inside a frame (Greenhouse on a company site)
                     for miss in NO_MATCH:
                         seen_boxes.append({"kind": "no-match", "label": ", ".join(miss["wanted"])[:200],
-                                           "choices": miss["choices"], "page": page_url})
+                                           "choices": miss["choices"], "page": page_url}
+                                          | ({"not_kept": miss["not_kept"]} if miss.get("not_kept") else {}))
                     NO_MATCH.clear()
-                    for kind in add_blocks(frame, want_blocks, block_clicks):
+                    for kind in add_blocks(frame, want_here.get(id(frame), want_blocks), block_clicks, block_seen):
                         seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})", "page": page_url})
                     try:
                         # marks unique across looks, pages and frames, so no two boxes ever share one
@@ -1698,6 +2163,8 @@ def run(job_id: int) -> str:
                             everything = frame.evaluate(READ_FIELDS_JS, {"prefix": "jhc", "all": True, "mark": False})
                         except Exception:
                             everything = fields
+                    if any((f.get("section") or "").strip() for f in everything):
+                        want_here[fid] = _blocks_wanted(everything, data["prof"], want_blocks)
                     why_now: dict[str, str] = {}
                     shown = _on_page(frame, resume_name)
                     actions, un, lf = plan(fields, data["prof"], data["saved"], note, job["company"], job["title"],
@@ -1706,7 +2173,7 @@ def run(job_id: int) -> str:
                                            resume_done=bool(files.get(resume_name)) or shown
                                            or _lists_attached_file(fields),
                                            ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown,
-                                           why=why_now, context=everything)
+                                           why=why_now, context=everything, no_replace=no_replace)
                     labels_by_id = {f["id"]: " ".join((f.get("label") or "").split()) for f in fields}
                     for bid, reason in why_now.items():
                         if not s["form_ai"]:
@@ -1715,6 +2182,11 @@ def run(job_id: int) -> str:
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
                     keep(fid, fields, actions, un, missed, page_url)
+                    for a in actions:
+                        if a["kind"] == "skills" and a.get("picked"):
+                            no_replace.add(("skills", a["label"]))
+                        elif a.get("replace") and a["label"] not in missed:
+                            no_replace.add((a.get("where") or "", a["label"]))
                     # Drop-downs whose choices didn't match our answer: Claude sees the real choices next
                     for a in actions:
                         if a["label"] in missed and a["kind"] in ("listbutton", "select2", "combobox") \
