@@ -40,6 +40,7 @@ from pathlib import Path
 
 from . import answers as answer_bank
 from . import ai, formai
+from .profile_store import JOBS
 from .config import DATA_DIR, PROJECT_DIR, RESUME_PATH, write_private_file
 
 PROFILE_DIR = DATA_DIR / "browser-profile"
@@ -143,6 +144,19 @@ OTHER_FILE = re.compile(_SPECIFIC_FILE + r"|other", re.I)
 # cover letter box of its own, the cover letter goes here.
 ATTACH_FILE = re.compile(r"attach|additional\s*(file|document|info)|supporting\s*(file|document)|"
                          r"other\s*(file|document)|more\s*(file|document)", re.I)
+
+
+def filled_values(job_id: int) -> list[dict]:
+    """What the filler put into each box last time (newest kept when a box was filled twice), for the Apply page."""
+    try:
+        rows = json.loads((PAGES_DIR / f"job-{int(job_id)}.values.json").read_text())
+    except (OSError, ValueError):
+        return []
+    last = {}
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict):
+            last[(r.get("section") or "", r.get("label") or "")] = r
+    return list(last.values())
 
 
 def status() -> dict:
@@ -336,7 +350,32 @@ SKIP = object()   # a box left alone on purpose (not a question we failed to ans
 HEARD = re.compile(r"how\s+did\s+you\s+(hear|find|learn|come\s+across)|how\s+you\s+(heard|found|learned|came)|"
                    r"where\s+did\s+you\s+(hear|find|see)|\bsource\b", re.I)
 HEARD_ALTS = ["Career Site", "Careers Site", "Careers Page", "Company Website", "Career Website", "Careers Website",
-              "Company Careers Website", "Website"]
+              "Company Careers Website", "Company Career Site", "{company} Careers", "{company} Career Site",
+              "{company} Careers Website", "{company} Website", "Website"]
+
+
+def _heard_alts(value: str | None, company: str) -> list[str]:
+    """'How did you hear about us?' is a list of short names. A saved sentence ('I found it on their careers
+    page') is never matched word by word against it (that can pick a wrong option): short names only."""
+    own = [value] if value and len(value.split()) <= 3 else []
+    return list(dict.fromkeys(own + [x.format(company=company).strip() for x in HEARD_ALTS]))
+
+
+# Boxes where your Profile wins over what the site put in itself (its resume reader often splits your
+# name its own way). Everything else the site filled is left alone. (A phone number is only put right
+# when it's your own number with a 0 or +91 in front; a different number is never changed.)
+PROFILE_WINS = {"first_name", "middle_name", "last_name", "full_name", "email", "address_line1",
+                "address_line2", "city", "postal_code", "linkedin_url", "github_url", "portfolio_url",
+                "country", "state", "phone_type"}
+
+
+def _shows(shown: str, want: str, loose: bool) -> bool:
+    """Does the box already show this value? Drop-downs (loose): 'India (+91)' shows 'India'.
+    Text boxes: the same words only, so 'Vishal' is not 'Vishal Kumar'."""
+    a, b = _norm(shown or ""), _norm(want or "")
+    if a == b:
+        return True
+    return loose and bool(a and b) and (f" {b} " in f" {a} " or f" {a} " in f" {b} ")
 # Language level boxes ("Written level", "Spoken level"): your answer, else the highest-sounding choice.
 LEVEL = re.compile(r"\b(written|spoken|reading|speaking|writing|oral|language)\b.{0,20}\b(level|proficiency)\b", re.I)
 LEVEL_ALTS = ["Fluent", "Advanced", "Proficient", "Full professional proficiency", "Professional working proficiency",
@@ -365,12 +404,65 @@ def _date_part(raw: str, label: str) -> str:
     return month if part.group(1).lower() in ("month", "mm") else year
 
 
-def _section_value(sec, label: str, prof: dict, pv: dict):
+def _block_map(fields: list[dict], prof: dict, pv: dict) -> dict:
+    """Which of your Profile jobs goes in which Work Experience block, and which Education block is your college.
+    A block the site filled itself (its resume reader, or your last application) is matched by its company
+    or job title, and a block that matches none of yours is left alone: details from one job never land in
+    another job's block. Empty blocks get the jobs no block has taken yet, in order.
+    Returns {("job" or "edu", block number): your job number (or 1 for the college), or None to leave it}."""
+    jobs = [n for n in range(1, JOBS + 1) if (prof.get(f"job{n}_title") or "").strip()]
+    blocks: dict[tuple, dict] = {}
+    for f in fields:
+        sec = SECTION.search(f.get("section") or "")
+        if not sec or sec.group(1).lower().startswith(("language", "website")):
+            continue
+        kind = "edu" if sec.group(1).lower().startswith("edu") else "job"
+        info = blocks.setdefault((kind, int(sec.group(3))), {})
+        shown = ((f.get("value") or f.get("current") or "").strip() if f.get("filled") else "")
+        if not shown or is_placeholder(shown):
+            continue
+        rules = EDU_RULES if kind == "edu" else JOB_RULES
+        key = next((k for p, k in rules if re.search(p, f.get("label") or "", re.I)), None)
+        if key in ("company", "title", "college"):
+            info[key] = shown
+    same = lambda a, b: _shows(a, b, loose=True)
+    out, taken = {}, set()
+    for (kind, n), info in sorted(blocks.items()):
+        if kind == "job" and (info.get("company") or info.get("title")):
+            m = next((j for j in jobs if j not in taken and info.get("company")
+                      and same(info["company"], prof.get(f"job{j}_company") or "")), None)
+            if m is None and not info.get("company"):
+                m = next((j for j in jobs if j not in taken
+                          and same(info["title"], prof.get(f"job{j}_title") or "")), None)
+            out[(kind, n)] = m
+            taken.add(m)
+        elif kind == "edu" and info.get("college"):
+            mine = any(same(info["college"], name) for name in _school_names(pv))
+            out[(kind, n)] = 1 if mine and "edu" not in taken else None
+            taken.add("edu" if mine else None)
+    free = [j for j in jobs if j not in taken]
+    for (kind, n), info in sorted(blocks.items()):
+        if (kind, n) in out:
+            continue
+        if kind == "job":
+            out[(kind, n)] = free.pop(0) if free else None
+        else:
+            out[(kind, n)] = None if "edu" in taken else 1
+            taken.add("edu")
+    return out
+
+
+def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = None):
     """What goes in a box inside a numbered block ('Work Experience 2', 'Education 1').
-    Returns (value, key) with value None when the Profile doesn't have it, None when the box
-    isn't one we know, or SKIP to leave the box alone."""
+    bmap (from _block_map) says which of your jobs a block is for. Returns (value, key) with value None
+    when the Profile doesn't have it, None when the box isn't one we know, or SKIP to leave the box alone."""
     n = int(sec.group(3))
     block = sec.group(1).lower()
+    kind = "edu" if block.startswith("edu") else "job"
+    if bmap is not None and (kind, n) in bmap and not block.startswith(("language", "website")):
+        if bmap[(kind, n)] is None:
+            return SKIP                   # a block that isn't one of yours (or a second college): left alone
+        n = bmap[(kind, n)]
     if block.startswith("language"):
         if n != 1:
             return SKIP                   # only one language is known
@@ -415,7 +507,7 @@ def _section_value(sec, label: str, prof: dict, pv: dict):
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
          cover_file=None, cover_done=False, resume_done=False, ask=None, tick_consent=False,
-         resume_shown=False) -> tuple[list[dict], list[str], list[str]]:
+         resume_shown=False, why=None, context=None) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
@@ -424,6 +516,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     each with the block it sits in as "section".
     tick_consent: tick "I agree" boxes too (Settings), instead of leaving them for you.
     resume_shown: your resume's file name is already on this page, so no second copy goes in.
+    why: if a dict is given, each box left empty gets the reason, by box id (shown to you on the page).
+    context: every box on the page (not only the new ones), to tell which Work Experience block is which job.
     Returns (actions, unanswered questions, boxes left for you on purpose)."""
     pv = profile_values(prof)
     pv["language"] = next((r["answer"] for r in saved or [] if (r["question"] or "").strip().lower() == "language"
@@ -431,6 +525,9 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     if any(re.search(r"\bmiddle\s*name", f.get("label") or "", re.I) for f in fields):
         pv["first_name"] = pv["first_only"]    # the middle name goes in its own box
     actions, unanswered, left = [], [], []
+    why = {} if why is None else why
+    bmap = _block_map(context if context is not None else fields, prof, pv)
+    from .profile_store import BY_KEY as PROFILE_FIELDS
     # An upload box that doesn't say what it's for gets the resume, when it's the only such box
     # and nothing else on the page is clearly the resume box.
     plain_uploads = [f for f in fields if f.get("kind") == "file" and not RESUME.search(f.get("label") or "")
@@ -465,6 +562,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                                 "file_name": upload_name(prof.get("full_name", ""), "Cover_Letter")})
             elif f.get("required"):
                 unanswered.append(label)
+                why[f["id"]] = "there's no file for this box"
             continue
         if kind == "checkbox" and COOKIE.search(label):
             continue                                  # cookie banners and "remember me": not the application
@@ -477,8 +575,10 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             else:
                 left.append(label)
             continue
-        if kind in ("listbutton", "select2") and not is_placeholder(f.get("current") or ""):
-            continue                                  # a choice is already made: leave it
+        # Something is in it already (the site's resume reader, your last application, or you). Only your
+        # Profile's own details (name, phone, address...) replace it, when they differ; see PROFILE_WINS.
+        prefilled = (kind in ("listbutton", "select2") and not is_placeholder(f.get("current") or "")) or \
+                    (bool(f.get("filled")) and kind in ("text", "textarea", "date", "combobox"))
         if f.get("prompt") and (f.get("current") or "").strip() and not re.search(r"\bskills?\b", label, re.I):
             continue                                  # a Workday prompt that already has a pick
         if kind == "listbutton" and " " not in label and re.search(r"[a-z][A-Z]", label):
@@ -496,7 +596,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                                                 or LOOSE_PART.search(label)) else None)
         got = None
         if value is None and sec:
-            got = _section_value(sec, label, prof, pv)
+            got = _section_value(sec, label, prof, pv, bmap)
             if got is SKIP:
                 continue
             if got is not None:
@@ -525,32 +625,48 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if row is not None and (rule is None or re.search(rule, row["question"], re.I)):
                 value, source = answer_bank.fill(row["answer"], company, role), f"answer #{row['id']}"
         if value is None and kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
-            value, source = HEARD_ALTS[0], "usual answer"
+            value, source = _heard_alts(None, company)[0], "usual answer"
         where = sec.group(0) if sec else (f.get("section") or "")
         if value is None:
-            if f.get("filled"):
+            if f.get("filled") or prefilled:
                 continue                              # it already has something in it
             if f.get("required") or kind in ("textarea", "select", "radio", "listbutton", "select2"):
                 unanswered.append(label)
+            if key and key in PROFILE_FIELDS and got is None:
+                why[f["id"]] = f"your Profile has no {PROFILE_FIELDS[key].label}"
+            elif got is not None:
+                why[f["id"]] = f"your Profile has nothing for this in {where}"
+            else:
+                why[f["id"]] = "no saved answer, and Claude didn't know it"
             if ask is not None:
                 ask.append(f | {"section": where})
             continue
+        replace = False
+        if prefilled:
+            shown = f.get("current") if kind in ("listbutton", "select2") else f.get("value") or ""
+            if key == "phone":
+                if _digits(shown) == _digits(value) or not _same_phone_with_prefix(shown, value):
+                    continue                          # your number already, or a different number: never changed
+                # else: your number with a 0 or +91 in front, which the filler puts right (apply_actions)
+            elif key in PROFILE_WINS and not _shows(shown, value, loose=kind in ("listbutton", "select2")):
+                replace = True                        # your Profile wins (e.g. the name split the way you want)
+            elif key != "form_skills":
+                continue                              # what the site put there stays
         if key == "college":
             alts = _school_names(pv)
         if kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
-            alts = [value] + HEARD_ALTS
+            alts = _heard_alts(value, company)
         if kind in ("select", "radio", "listbutton", "combobox", "select2") and (LEVEL.search(label) or key == "lang_level"):
             alts = [value] + LEVEL_ALTS
         if key == "country" and re.search(r"region", label, re.I):
             alts = [value, "Asia", "Asia Pacific", "Asia-Pacific", "APAC", "South Asia"]
         if f.get("itype") == "number" and isinstance(value, str) and not re.fullmatch(r"\s*\d[\d,]*(\.\d+)?\s*", value):
             unanswered.append(f"{label} (this box takes only a number)")
+            why[f["id"]] = "it takes only a number, and your answer isn't one"
             if ask is not None:
                 ask.append(f | {"section": where})
             continue
         alts = alts or [value]
-        if f.get("filled") and kind in ("text", "textarea", "date", "combobox") and key not in ("phone", "form_skills"):
-            continue                                  # it already has something in it: never overwritten
         if key == "form_skills" and kind == "combobox":   # Workday "Type to Add Skills": one skill at a time
             have = {_skill_key(x) for x in (f.get("current") or "").split(",")} - {""}
             skills = [x.strip() for x in value.split(",") if x.strip() and _skill_key(x) not in have]
@@ -561,12 +677,13 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             continue
         if kind in ("combobox", "listbutton", "select2"):     # the choices only show up after a click
             actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
-                            "prompt": bool(f.get("prompt")), "key": key})
+                            "prompt": bool(f.get("prompt")), "key": key, "replace": replace})
             continue
         if kind in ("select", "radio"):
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
             if option is None:
                 unanswered.append(label)
+                why[f["id"]] = "none of its choices matched your answer"
                 if ask is not None and key != "college":
                     ask.append(f | {"section": where})
                 continue
@@ -575,7 +692,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             if not re.match(r"\s*yes\b", value, re.I):
                 continue
             value = "check"
-        actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label, "key": key})
+        actions.append({"id": f["id"], "kind": kind, "value": value, "from": source, "label": label, "key": key,
+                        "replace": replace})
     return actions, list(dict.fromkeys(unanswered)), list(dict.fromkeys(left))
 
 
@@ -850,6 +968,8 @@ READ_FIELDS_JS = r"""
               required: el.required || el.getAttribute('aria-required') === 'true' || /[*✱]\s*$/.test(label),
               options: el.tagName === 'SELECT' ? [...el.options].map(o => text(o)).filter(Boolean) : [],
               current: kind === 'listbutton' ? shown : prompt ? picks : '', filled, section: sectionOf(el), prompt,
+              // what's in the box now (used only in memory, to compare with your Profile; never saved)
+              value: ['text', 'textarea', 'combobox', 'date'].includes(kind) ? (el.value || '').slice(0, 120) : '',
               auto: auto.slice(0, 80), role, itype: (el.getAttribute('type') || '').toLowerCase(),
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
@@ -897,6 +1017,7 @@ PICK_JS = r"""
   return out;
 }"""
 _pick_round = [0]
+LAST_PICK = [""]   # the text of the choice clicked last (what really went into a drop-down)
 # Choices seen for questions that found no match: saved in the layout file so the filler can learn them.
 NO_MATCH: list[dict] = []
 
@@ -920,6 +1041,7 @@ def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None) -> bool:
         for pick in picks:
             if pick is not None:
                 frame.locator(f'[data-jh-opt="{cands[texts.index(pick)]["id"]}"]').first.click(timeout=3000)
+                LAST_PICK[0] = pick
                 return True
         if waited >= wait_ms:
             NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
@@ -1121,13 +1243,13 @@ def _type_phone(frame, box, phone: str) -> None:
     box.fill("", timeout=3000)
     box.fill(phone, timeout=3000)
     frame.wait_for_timeout(300)
-    if _same_phone_with_prefix(box.input_value(timeout=2000), phone):   # some boxes reformat as you type
-        box.fill("", timeout=3000)
-        box.press_sequentially(phone, delay=40, timeout=5000)
     try:
+        if _same_phone_with_prefix(box.input_value(timeout=1500), phone):   # some boxes reformat as you type
+            box.fill("", timeout=3000)
+            box.press_sequentially(phone, delay=40, timeout=5000)
         box.blur(timeout=2000)
     except Exception:
-        pass
+        pass             # the site drew the box again while we typed: the next look checks the new one
     frame.wait_for_timeout(300)
 
 
@@ -1263,6 +1385,50 @@ MARK_JS = """ids => {
 }"""
 
 
+# Boxes still empty get a red dashed outline with the reason (hover over it); boxes filled since lose it.
+OUTLINE_JS = """({red, clear}) => {
+  const all = [];
+  const walk = root => root.querySelectorAll('*').forEach(e => { all.push(e); if (e.shadowRoot) walk(e.shadowRoot); });
+  walk(document);
+  const find = id => all.filter(e => { const v = e.getAttribute('data-jh') || ''; return v === id || v.startsWith(id + '-'); })
+    .map(e => e.type === 'radio' ? (e.closest('label') || e.parentElement) : e);
+  clear.forEach(id => find(id).forEach(t => { if (t.style.outline.includes('dashed')) { t.style.outline = ''; t.removeAttribute('title'); } }));
+  red.forEach(([id, why]) => find(id).forEach(t => {
+    t.style.outline = '3px dashed #d33'; t.style.outlineOffset = '2px';
+    t.setAttribute('title', 'job-hunter left this empty: ' + why);
+  }));
+}"""
+
+# A small note in the corner of the form window: what was filled, and what's still empty and why.
+# Text only (never the page's HTML), and nothing in it can send the form.
+PANEL_JS = """(info) => {
+  if (window.__jhPanelClosed) return;
+  let box = document.getElementById('jh-review');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'jh-review';
+    box.setAttribute('style', 'position:fixed;top:10px;right:10px;z-index:2147483647;max-width:360px;max-height:55vh;' +
+      'overflow:auto;background:#fffbe6;border:2px solid #f2b705;border-radius:8px;padding:8px 12px;' +
+      'font:13px/1.45 sans-serif;color:#222;box-shadow:0 2px 12px rgba(0,0,0,.25)');
+    document.documentElement.appendChild(box);
+  }
+  box.textContent = '';
+  const add = (tag, text, style) => { const e = document.createElement(tag); e.textContent = text;
+    if (style) e.setAttribute('style', style); box.appendChild(e); return e; };
+  const x = add('button', '×', 'float:right;border:0;background:none;font-size:18px;line-height:1;cursor:pointer');
+  x.type = 'button';
+  x.addEventListener('click', () => { window.__jhPanelClosed = true; box.remove(); });
+  add('div', 'job-hunter', 'font-weight:bold');
+  add('div', info.head);
+  if (info.empty.length) {
+    add('div', 'Still empty (red dashed outline):', 'margin-top:6px;font-weight:bold;color:#b22');
+    const ul = add('ul', '', 'margin:2px 0 0 18px;padding:0');
+    info.empty.forEach(t => { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
+  }
+  add('div', 'Nothing was submitted. Check every box, then press Next or Submit yourself.', 'margin-top:6px;color:#555');
+}"""
+
+
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
     """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
     if a["kind"] == "combobox":
@@ -1305,6 +1471,7 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     ok = _open_and_pick(frame, a, box, alts, alts)
                 if ok:
                     done += 1
+                    a["picked"] = LAST_PICK[0]
                 else:
                     missed.append(a["label"])
                 continue
@@ -1334,19 +1501,25 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     if not box.inner_text(timeout=2000).strip():   # never overwrite what's there
                         box.click(timeout=3000)
                         frame.page.keyboard.insert_text(a["value"])
-                elif a.get("key") == "phone" and _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
-                    # Your own number with a 0 or +91 in front: put the plain number in.
-                    _type_phone(frame, box, a["value"])
-                    if _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
-                        missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
-                        continue
+                elif a.get("key") == "phone":
+                    now = box.input_value(timeout=2000)
+                    if now.strip() and _digits(now) == _digits(a["value"]):
+                        pass                                # already your number
+                    elif now.strip() and not a.get("replace") and not _same_phone_with_prefix(now, a["value"]):
+                        pass                                # something else is there: never overwritten
+                    else:                                   # empty, or your number with a 0 or +91 in front
+                        _type_phone(frame, box, a["value"])
+                        try:
+                            after = box.input_value(timeout=1500)
+                        except Exception:
+                            after = None    # the site drew the box again after typing: the next look checks it
+                        if after is not None and _same_phone_with_prefix(after, a["value"]):
+                            missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
+                            continue
+                elif a.get("replace"):                      # your Profile wins over what the site put there
+                    box.fill(a["value"], timeout=3000)
                 elif box.input_value(timeout=2000).strip():   # never overwrite what's there
                     pass
-                elif a.get("key") == "phone":
-                    _type_phone(frame, box, a["value"])
-                    if _same_phone_with_prefix(box.input_value(timeout=2000), a["value"]):
-                        missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
-                        continue
                 elif a["kind"] == "date":
                     # Date parts want real key presses. No click: Workday lays a cover over these boxes,
                     # so focus the box itself and type.
@@ -1370,6 +1543,15 @@ def form_url(job) -> str:
     if job["source"] == "ashby" and not url.rstrip("/").endswith("/application"):
         return url.rstrip("/") + "/application"
     return url
+
+
+def _typed_entry(a: dict, f: dict) -> dict:
+    """One line for the Apply page's 'what went into each box' list. Only what the filler put in."""
+    value = a.get("file_name") if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
+        a.get("picked") or (", ".join(a["alts"][:12]) if a["kind"] == "skills" else a.get("value"))
+    how = a.get("from") or ""
+    return {"label": " ".join((a.get("label") or "").split())[:120], "section": (f.get("section") or "")[:40],
+            "value": str(value or "")[:200], "from": how + (" (replaced what the site had)" if a.get("replace") else "")}
 
 
 def _ai_key(f: dict) -> tuple:
@@ -1430,6 +1612,10 @@ def run(job_id: int) -> str:
         result: dict[str, str] = {}   # each question's latest result: "filled", "missed" or "unanswered"
         files: dict[str, bool] = {}   # each file's latest upload: did it go in?
         done_ids, had_value, retried = set(), set(), set()   # boxes we filled / that had something / retried
+        failed_ids = set()                 # boxes whose last try failed: they always get the one more go
+        why_boxes: dict[tuple, tuple] = {}  # boxes left empty: (frame id, box id) -> (frame, label, reason)
+        typed: list[dict] = []             # what went into each box (your own details only), for the Apply page
+        values_file = PAGES_DIR / f"job-{int(job_id)}.values.json"
         pending, asked_ids, ai_cache, for_claude = {}, set(), {}, []
         ai_filled, ai_problem = [], [""]
         state = {"pending_since": None, "swept": True}
@@ -1449,10 +1635,15 @@ def run(job_id: int) -> str:
                     files[a["file_name"]] = ok
                 if ok:
                     done_ids.add((fid, a["id"]))
+                    failed_ids.discard((fid, a["id"]))
+                    why_boxes.pop((fid, a["id"]), None)
                     if a.get("from") == "consent":
                         ticked.append(a["label"])
-                elif a.get("key") in ("college", "form_skills"):
-                    retried.add((fid, a["id"]))      # a slow search: tried once is enough
+                    typed.append(_typed_entry(a, by_id.get(a["id"], {})))
+                else:
+                    failed_ids.add((fid, a["id"]))
+                    if a.get("key") in ("college", "form_skills"):
+                        retried.add((fid, a["id"]))      # a slow search: tried once is enough
             labels = {a["label"] for a in actions}
             for m in missed:
                 if m not in labels:
@@ -1490,22 +1681,37 @@ def run(job_id: int) -> str:
                         continue
                     fid = id(frame)
                     had_value.update((fid, f["id"]) for f in fields if f.get("filled"))
+                    everything = fields
                     if full:
-                        # Only boxes still empty that nobody ever filled: if you cleared a box, it stays clear.
-                        fields = [f for f in fields if not f.get("filled") and (fid, f["id"]) not in done_ids
-                                  and (fid, f["id"]) not in had_value and (fid, f["id"]) not in retried]
+                        # Boxes still empty that nobody ever filled (if you cleared a box, it stays clear),
+                        # and boxes whose last try failed. Each gets one more go.
+                        fields = [f for f in fields if (fid, f["id"]) not in retried and (
+                            (fid, f["id"]) in failed_ids or (not f.get("filled") and (fid, f["id"]) not in done_ids
+                                                              and (fid, f["id"]) not in had_value))]
                         retried.update((fid, f["id"]) for f in fields)
                     else:
                         totals["seen_now"] += len(fields)
                     if not fields:
                         continue
+                    if not full and any((f.get("section") or "").strip() for f in fields):
+                        try:      # every box on the page (marks nothing), to tell which block is which job
+                            everything = frame.evaluate(READ_FIELDS_JS, {"prefix": "jhc", "all": True, "mark": False})
+                        except Exception:
+                            everything = fields
+                    why_now: dict[str, str] = {}
                     shown = _on_page(frame, resume_name)
                     actions, un, lf = plan(fields, data["prof"], data["saved"], note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
                                            cover_done=bool(files.get(cover_name)) or _on_page(frame, cover_name),
                                            resume_done=bool(files.get(resume_name)) or shown
                                            or _lists_attached_file(fields),
-                                           ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown)
+                                           ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown,
+                                           why=why_now, context=everything)
+                    labels_by_id = {f["id"]: " ".join((f.get("label") or "").split()) for f in fields}
+                    for bid, reason in why_now.items():
+                        if not s["form_ai"]:
+                            reason = reason.replace(", and Claude didn't know it", "")
+                        why_boxes[(fid, bid)] = (frame, labels_by_id.get(bid, ""), reason)
                     n, missed = apply_actions(frame, fields, actions)
                     got += n
                     keep(fid, fields, actions, un, missed, page_url)
@@ -1563,10 +1769,13 @@ def run(job_id: int) -> str:
                     frame.evaluate(MARK_JS, [a["id"] for a in done])
                 except Exception:
                     continue
+                by_id = {f["id"]: f for f in fs}
                 for a in done:
                     ai_filled.append(a["label"])
                     result[a["label"]] = "filled"
                     done_ids.add((id(frame), a["id"]))
+                    why_boxes.pop((id(frame), a["id"]), None)
+                    typed.append(_typed_entry(a, by_id.get(a["id"], {})))
                     seen_boxes.append({"kind": "claude", "label": a["label"][:200], "page": frame.url.split("?")[0][:200]})
                 got += n
             totals["filled"] += got
@@ -1593,12 +1802,52 @@ def run(job_id: int) -> str:
                       "as soon as they show up." if totals["filled"] < 3 else ""))
             cover.put(conn, job_id, "\n".join(dict.fromkeys(still + extra)), "unanswered")
             cover.put(conn, job_id, msg, "fill_log")
+            write_private_file(values_file, json.dumps(typed[-400:], ensure_ascii=False).encode())
             return msg
+
+        def show_review() -> None:
+            """In the form window: red outlines on boxes still empty (with the reason), and a corner note."""
+            by_frame: dict = {}
+            for key, (frame, label, reason) in list(why_boxes.items()):
+                by_frame.setdefault(frame, []).append((key, label, reason))
+            empty = []
+            for frame, items in by_frame.items():
+                try:
+                    now = {f["id"]: f for f in frame.evaluate(READ_FIELDS_JS, {"prefix": "jhq", "all": True,
+                                                                               "mark": False})}
+                except Exception:
+                    for key, _, _ in items:
+                        why_boxes.pop(key, None)      # that page or frame is gone
+                    continue
+                red, clear = [], []
+                for key, label, reason in items:
+                    f = now.get(key[1])
+                    if f is None:
+                        why_boxes.pop(key, None)      # not on this page any more
+                    elif f.get("filled"):
+                        clear.append(key[1])
+                        why_boxes.pop(key, None)      # you (or the site) filled it
+                    else:
+                        red.append([key[1], reason])
+                        empty.append(f"{label[:70]}: {reason}")
+                try:
+                    frame.evaluate(OUTLINE_JS, {"red": red, "clear": clear})
+                except Exception:
+                    pass
+            by_ai = len(set(ai_filled))
+            head = (f"Filled {totals['filled']} boxes"
+                    + (f", {by_ai} of them by Claude (yellow outline: please check)" if by_ai else "") + ".")
+            for pg in [p for p in ctx.pages if not p.is_closed()]:
+                try:
+                    pg.main_frame.evaluate(PANEL_JS, {"head": head, "empty": list(dict.fromkeys(empty))[:15]})
+                except Exception:
+                    pass
 
         msg = ""
         try:
             look()
             msg = note_it()
+            show_review()
             # Leave the window for you, and keep filling boxes that show up later (after you press
             # Next, or on the next step). It never presses Next or Submit. Quits when you close the window.
             deadline = time.time() + WAIT_FOR_YOU
@@ -1635,6 +1884,7 @@ def run(job_id: int) -> str:
                     state["pending_since"] = None
                 if got or again:
                     msg = note_it()
+                    show_review()
         finally:
             _save_session(ctx)
             try:

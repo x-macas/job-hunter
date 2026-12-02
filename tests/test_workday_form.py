@@ -147,10 +147,13 @@ def test_workday_like_form(tmp_path):
 
 
 def test_chosen_dropdown_is_left_alone():
-    fields = [{"id": "a", "kind": "listbutton", "label": "State*", "current": "Maharashtra"},
-              {"id": "b", "kind": "listbutton", "label": "Phone Device Type*", "current": "Select One"}]
+    # A choice the site made that isn't one of your Profile details stays; your own state is set to yours.
+    fields = [{"id": "a", "kind": "listbutton", "label": "Degree*", "current": "Bachelor's Degree"},
+              {"id": "b", "kind": "listbutton", "label": "Phone Device Type*", "current": "Select One"},
+              {"id": "c", "kind": "listbutton", "label": "State*", "current": "Madhya Pradesh"},
+              {"id": "d", "kind": "listbutton", "label": "State*", "current": "Maharashtra"}]
     actions, _, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, False)
-    assert [a["id"] for a in actions] == ["b"]
+    assert [a["id"] for a in actions] == ["b", "d"]
 
 
 def test_known_box_does_not_borrow_an_unrelated_answer():

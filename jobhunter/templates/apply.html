@@ -65,7 +65,7 @@
   </div>
 </section>
 
-{% if unanswered or fill_log %}
+{% if unanswered or fill_log or filled_values %}
 <section class="card">
   <h2>Last time the form was filled</h2>
   {% if unanswered %}
@@ -82,6 +82,21 @@
   {% endfor %}
   {% endif %}
   {% if fill_log %}<p class="small muted">{{ fill_log }}</p>{% endif %}
+  {% if filled_values %}
+  <details>
+    <summary>What went into each box ({{ filled_values | length }})</summary>
+    <p class="small muted">Only what the filler put in. "Claude" rows are its answers: check those first.
+      Something wrong? Fix it in the form, and save the right answer above or on the Answers page for next time.</p>
+    <table class="small">
+      <tr><th>Box</th><th>What went in</th><th>From</th></tr>
+      {% for v in filled_values %}
+      <tr{% if v['from'] == 'Claude' %} class="warn"{% endif %}>
+        <td>{% if v['section'] %}{{ v['section'] }}: {% endif %}{{ v['label'] }}</td>
+        <td>{{ v['value'] }}</td><td>{{ v['from'] }}</td></tr>
+      {% endfor %}
+    </table>
+  </details>
+  {% endif %}
 </section>
 {% endif %}
 

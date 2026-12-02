@@ -48,7 +48,7 @@ def apply_job(job_id):
     missing = [f.label for f in profile_store.FIELDS if f.key in profile_store.FORM_BASICS
                and not (prof.get(f.key) or "").strip()]
     return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job), uploads=uploads,
-                           missing=missing,
+                           missing=missing, filled_values=formfill.filled_values(job_id),
                            note_is_usual=not note and bool(cover.usual(db, job)),
                            tex=bool(tailor.source()), latex=tailor.compiler() is not None,
                            edits=tailor.saved_edits(db, job_id), tailored=tailor.pdf_path(job_id).exists(),

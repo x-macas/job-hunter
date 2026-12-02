@@ -118,13 +118,22 @@ def test_no_second_resume_and_filled_boxes_left_alone(tmp_path):
     box = [{"id": "r", "kind": "file", "label": "Resume/CV Upload a file"}]
     assert formfill.plan(box, PROFILE, [], "", "A", "B", 0.6, True, resume)[0]
     assert formfill.plan(box, PROFILE, [], "", "A", "B", 0.6, True, resume, resume_shown=True)[0] == []
-    fields = [{"id": "g", "kind": "text", "label": "Local Given Name(s)", "filled": True},
+    fields = [{"id": "g", "kind": "text", "label": "Local Given Name(s)", "filled": True, "value": "Ravi Kumar"},
               {"id": "q", "kind": "radio", "label": "Have you worked here before?", "options": ["Yes", "No"], "filled": True},
-              {"id": "x", "kind": "text", "label": "Favourite food", "filled": True},
-              {"id": "p", "kind": "text", "label": "Phone Number*", "filled": True}]
+              {"id": "x", "kind": "text", "label": "Favourite food", "filled": True, "value": "Dosa"},
+              {"id": "p", "kind": "text", "label": "Phone Number*", "filled": True, "value": "+91 98765 43210"},
+              {"id": "ok", "kind": "text", "label": "Mobile", "filled": True, "value": "98765 43210"},
+              # the site's resume reader split the name its own way: your Profile wins
+              {"id": "n", "kind": "text", "label": "Given Name(s)*", "filled": True, "value": "Ravi"},
+              {"id": "c", "kind": "listbutton", "label": "Country*", "current": "India", "filled": True},
+              {"id": "s", "kind": "listbutton", "label": "State*", "current": "Maharashtra", "filled": True},
+              {"id": "h", "kind": "listbutton", "label": "How Did You Hear About Us?*", "current": "LinkedIn", "filled": True}]
     ask = []
     actions, unanswered, _ = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, False, ask=ask)
-    assert [a["id"] for a in actions] == ["p"]          # only the phone (a 0 or +91 in front gets fixed)
+    got = {a["id"]: a for a in actions}
+    assert sorted(got) == ["n", "p", "s"]               # what's already right, or not yours to change, stays
+    assert got["n"]["value"] == "Ravi Kumar" and got["n"]["replace"]
+    assert not got["p"]["replace"] and got["s"]["value"] == "Madhya Pradesh"   # the phone: only the +91 goes
     assert unanswered == [] and ask == []
 
 
@@ -261,10 +270,12 @@ const report = () => {
     agree: document.getElementById('agree').checked, ck: document.getElementById('ck').checked,
     adult: document.getElementById('adult').checked,
     mode: [...document.querySelectorAll('[role=radio]')].filter(r => r.getAttribute('aria-checked') === 'true').map(r => r.textContent)[0] || '',
-    city: document.querySelector('my-field').shadowRoot.querySelector('input').value})});
+    city: document.querySelector('my-field').shadowRoot.querySelector('input').value,
+    panel: (document.getElementById('jh-review') || {}).textContent || ''})});
 };
 document.addEventListener('input', report, true);
 document.addEventListener('change', report, true);
+setTimeout(() => setInterval(report, 700), 3000);      // later on, also the corner note
 </script></body></html>"""
 
 
@@ -333,7 +344,11 @@ def test_the_whole_filler(app, tmp_path, monkeypatch):
     layout = json.loads((formfill.PAGES_DIR / f"job-{job_id}.json").read_text())
     assert {"label": "First Name*", "outcome": "profile"}.items() <= next(x for x in layout if x["label"] == "First Name*").items()
     assert not any("12 Lake Road" in json.dumps(x) for x in layout)          # the layout never holds your answers
-    assert answers.all_answers(conn) is not None
+    assert "Nothing was submitted" in last["panel"] and "Filled" in last["panel"]
+    went = {(r["label"], r["from"]): r["value"] for r in formfill.filled_values(job_id)}
+    assert went[("First Name*", "profile")] == "Ravi Kumar"
+    assert went[("Why do you want to work here?", "Claude")] == "I like the work you do."
+    assert went[("I agree to the privacy policy", "consent")] == "ticked"
     conn.close()
 
 
@@ -392,3 +407,85 @@ def test_fill_again_keeps_the_open_window(logged_in, app, monkeypatch):
     monkeypatch.setattr(formfill, "running_info", lambda: {"pid": 1, "job": job_id, "started": 0})
     r = logged_in.post(f"/job/{job_id}/fill", data={"csrf": token}, follow_redirects=True)
     assert started == [job_id] and "sign-in to the job site is kept" in r.get_data(as_text=True)
+
+
+def test_blocks_the_site_filled_are_matched_to_your_jobs():
+    """Workday's resume reader made the blocks in its own order: details never cross from one job to another."""
+    prof = PROFILE | {"job3_title": "Intern", "job3_company": "Gamma", "job3_location": "Noida", "job3_from": "12/2024",
+                      "job3_to": "02/2025"}
+    block = lambda n, **have: [
+        {"id": f"t{n}", "kind": "text", "label": "Job Title*", "section": f"Work Experience {n}",
+         "filled": "title" in have, "value": have.get("title", "")},
+        {"id": f"c{n}", "kind": "text", "label": "Company*", "section": f"Work Experience {n}",
+         "filled": "company" in have, "value": have.get("company", "")},
+        {"id": f"l{n}", "kind": "text", "label": "Location", "section": f"Work Experience {n}"}]
+    fields = (block(1, title="Software Engineer", company="Beta Labs Pvt Ltd")   # your job 2, first on the page
+              + block(2, title="Founder", company="My Side Thing")                 # not one of your jobs
+              + block(3))                                                          # an empty block you added
+    actions, _, _ = formfill.plan(fields, prof, [], "", "A", "B", 0.6, False)
+    got = {a["id"]: a["value"] for a in actions}
+    assert "l1" not in got                    # job 2 has no location in the Profile: nothing from another job
+    assert not any(k.endswith("2") for k in got)                    # the block that isn't yours: left alone
+    assert got["t3"] == "Data Trainer" and got["c3"] == "Acme AI" and got["l3"] == "Remote"   # job 1
+    # the same page read box by box (a later look sees only the new block): the map still holds
+    later, _, _ = formfill.plan(block(3), prof, [], "", "A", "B", 0.6, False, context=fields)
+    assert {a["id"]: a["value"] for a in later}["c3"] == "Acme AI"
+
+
+def test_education_block_that_is_not_your_college():
+    edu = lambda n, school="": [
+        {"id": f"s{n}", "kind": "combobox", "label": "School or University*", "section": f"Education {n}",
+         "prompt": True, "filled": bool(school), "current": school},
+        {"id": f"g{n}", "kind": "text", "label": "Overall Result (GPA)", "section": f"Education {n}"}]
+    actions, _, _ = formfill.plan(edu(1, "Delhi Public School") + edu(2), PROFILE, [], "", "A", "B", 0.6, False)
+    got = {a["id"]: a["value"] for a in actions}
+    assert "g1" not in got and got["g2"] == "7.1"        # your GPA goes to your college's block only
+
+
+def test_how_did_you_hear_never_matches_a_sentence():
+    alts = formfill._heard_alts("I found it on the Acme careers page", "Acme")
+    assert "I found it on the Acme careers page" not in alts and alts[0] == "Career Site" and "Acme Careers" in alts
+    assert formfill._heard_alts("LinkedIn", "Acme")[0] == "LinkedIn"     # a short saved answer goes first
+
+
+@browser_needed
+def test_review_panel_and_red_outlines(tmp_path):
+    from playwright.sync_api import sync_playwright
+    f = tmp_path / "r.html"
+    f.write_text("""<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
+<div><label for="a1">Address Line 1*</label><input id="a1"></div><div><label for="c">City</label><input id="c"></div>
+<button type="submit">Submit</button></form></body></html>""")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(f.as_uri())
+        by = {x["label"]: x for x in page.evaluate(formfill.READ_FIELDS_JS, "jh1x")}
+        a1 = by["Address Line 1*"]["id"]
+        page.evaluate(formfill.OUTLINE_JS, {"red": [[a1, "your Profile has no Address line 1"]], "clear": []})
+        assert "dashed" in page.eval_on_selector("#a1", "e => e.style.outline")
+        assert "Profile has no Address line 1" in page.get_attribute("#a1", "title")
+        page.evaluate(formfill.PANEL_JS, {"head": "Filled 1 boxes.", "empty": ["Address Line 1*: your Profile has no Address line 1"]})
+        panel = page.inner_text("#jh-review")
+        assert "Still empty" in panel and "Address Line 1*" in panel and "Nothing was submitted" in panel
+        assert page.evaluate(formfill.READ_FIELDS_JS, "jh2x") == []        # the note adds no boxes of its own
+        page.fill("#a1", "12 Lake Road")
+        page.evaluate(formfill.OUTLINE_JS, {"red": [], "clear": [a1]})
+        assert page.eval_on_selector("#a1", "e => e.style.outline") == ""
+        page.click("#jh-review button")                                    # you can close it
+        page.evaluate(formfill.PANEL_JS, {"head": "x", "empty": []})
+        assert page.locator("#jh-review").count() == 0 and page.title() != "SUBMITTED"
+        browser.close()
+
+
+def test_what_went_into_each_box():
+    path = formfill.PAGES_DIR / "job-9.values.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"label": "City", "section": "", "value": "Bhopl", "from": "profile"},
+                                {"label": "City", "section": "", "value": "Bhopal", "from": "profile"},
+                                {"label": "Why us?", "section": "", "value": "I like it.", "from": "Claude"}]))
+    rows = formfill.filled_values(9)
+    assert [(r["label"], r["value"]) for r in rows] == [("City", "Bhopal"), ("Why us?", "I like it.")]
+    assert formfill.filled_values(10) == []
+    entry = formfill._typed_entry({"kind": "listbutton", "label": "State*", "value": "MP", "picked": "Madhya Pradesh",
+                                   "from": "profile", "replace": True}, {"section": ""})
+    assert entry["value"] == "Madhya Pradesh" and "replaced" in entry["from"]
