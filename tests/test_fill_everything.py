@@ -489,3 +489,15 @@ def test_what_went_into_each_box():
     entry = formfill._typed_entry({"kind": "listbutton", "label": "State*", "value": "MP", "picked": "Madhya Pradesh",
                                    "from": "profile", "replace": True}, {"section": ""})
     assert entry["value"] == "Madhya Pradesh" and "replaced" in entry["from"]
+
+
+def test_apply_page_lists_what_went_in(logged_in, app):
+    from test_tailor import _job
+    job_id = _job(app)
+    path = formfill.PAGES_DIR / f"job-{job_id}.values.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"label": "City", "section": "", "value": "Bhopal", "from": "profile"},
+                                {"label": "Why us?", "section": "", "value": "<b>I like it.</b>", "from": "Claude"}]))
+    html = logged_in.get(f"/job/{job_id}/apply").get_data(as_text=True)
+    assert "What went into each box (2)" in html and "Bhopal" in html
+    assert "<b>I like it.</b>" not in html and "&lt;b&gt;I like it.&lt;/b&gt;" in html    # shown as text, never as HTML
