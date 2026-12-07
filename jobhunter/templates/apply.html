@@ -22,7 +22,7 @@
     {% endif %}
     <form method="post" action="{{ url_for('pages.fill_form', job_id=job.id) }}">
       <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-      <button class="btn pri" {% if not filler.ready or not job.url.startswith('http') %}disabled{% endif %}>Fill the form for me</button>
+      <button class="btn pri" {% if not filler.ready or not job.url.startswith('http') or blocked %}disabled{% endif %}>Fill the form for me</button>
     </form>
     <a class="btn" href="{{ url_for('pages.prep_job', job_id=job.id) }}">Prepare</a>
     {% if app %}
@@ -42,6 +42,7 @@
     {% endif %}
   </div>
   {% if not filler.ready %}<p class="small muted">{{ filler.why }}</p>{% endif %}
+  {% if blocked %}<p class="small"><strong>The form filler won't open this form for now.</strong> {{ blocked }}</p>{% endif %}
   {% if missing %}
   <p class="small"><strong>Forms will ask for these, but your Profile doesn't have them yet:</strong>
     {{ missing | join(', ') }}. <a href="{{ url_for('pages.profile') }}">Add them on the Profile page</a>

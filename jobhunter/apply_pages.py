@@ -47,7 +47,9 @@ def apply_job(job_id):
     prof = profile_store.get_all(db)
     missing = [f.label for f in profile_store.FIELDS if f.key in profile_store.FORM_BASICS
                and not (prof.get(f.key) or "").strip()]
+    blocked = formfill.blocked_for(job, settings_store.get_all(db)["form_bot_check_days"])
     return render_template("apply.html", job=job, app=app_row, note=note or cover.usual(db, job), uploads=uploads,
+                           blocked=formfill.blocked_note(blocked) if blocked else "",
                            missing=missing, filled_values=formfill.filled_values(job_id),
                            note_is_usual=not note and bool(cover.usual(db, job)),
                            tex=bool(tailor.source()), latex=tailor.compiler() is not None,
@@ -118,6 +120,10 @@ def fill_form(job_id):
     job = _job_or_none(db, job_id)
     if job is None:
         return redirect(url_for("pages.today"))
+    blocked = formfill.blocked_for(job, settings_store.get_all(db)["form_bot_check_days"])
+    if blocked:
+        flash(formfill.blocked_note(blocked), "error")
+        return redirect(url_for("pages.apply_job", job_id=job_id))
     st = formfill.status()
     was_open = st["ready"] and formfill.busy()
     info = formfill.running_info() if was_open else None

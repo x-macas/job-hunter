@@ -76,6 +76,7 @@ Playwright (form filling), Gmail over IMAP/SMTP with an app password.
    answers (matched even when a form words the question differently), the resume file and the cover note.
    It never clicks Submit and never touches password boxes. Custom drop-downs are only picked when an
    option really matches, and a pick only counts when the site really shows it as chosen.
+   If a site shows it a bot check, it stops there (see below) and I fill that form myself.
 4. Questions it couldn't answer are listed on the Apply page with a box to answer them once, for every form after.
 5. **I applied** puts the job on the Tracker board (Applied, Emailed, Replied, Interview, Offer / Rejected),
    with a note per job and a flag when there's been no reply for a while.
@@ -147,6 +148,11 @@ It never presses Next or Submit. The aim is every box filled; I read them and re
    a space, so "C++ STL" would be saved as "C STL": there, a skill with a '+' only goes in under its real
    name from their list, or by another name of the same skill ("Standard Template Library"), else it's
    left out and the Apply page says why.
+7. **Bot checks are respected.** If a page is only a bot check ("We detected unusual activity", "Verify you
+   are human", "Press & Hold", "Access to this page has been denied"), the filler stops at once. It doesn't
+   type, click or mark anything on that page, and it never tries to get past the check. The Apply page says
+   what happened, and the filler leaves that site alone for 30 days (Settings), so I fill that form myself
+   in my own browser. A normal form with a captcha box at the end isn't a bot check; the captcha is left for me.
 
 The Apply page warns when the Profile is missing something forms always ask for (like Address line 1 or
 PIN code); nothing can guess those.

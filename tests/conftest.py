@@ -19,6 +19,7 @@ def no_real_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(formfill, "PAGES_DIR", tmp_path / "formfill-pages")
     monkeypatch.setattr(formfill, "SESSION_FILE", tmp_path / "formfill-session.json")
     monkeypatch.setattr(formfill, "AGAIN_FILE", tmp_path / "formfill.again")
+    monkeypatch.setattr(formfill, "BLOCKED_FILE", tmp_path / "formfill-blocked.json")
     from jobhunter.sources import portals
     monkeypatch.setattr(portals, "JOB_PAGES_FILE", tmp_path / "job_pages.json")
     monkeypatch.setattr(portals, "READS_FILE", tmp_path / "sitemap_reads.json")

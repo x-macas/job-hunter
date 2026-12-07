@@ -209,6 +209,11 @@ SETTINGS = [
     Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
             "sonnet answers better; haiku is faster and uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
+    Setting("form_bot_check_days", "After a site shows the form filler a bot check, leave it alone for (days)",
+            "Applying", "int", 30, min=0, max=365,
+            help="A bot check is a page like \"We detected unusual activity\" or \"Verify you are human\". The filler "
+                 "never tries to get past one: it stops, and you fill that form in your own browser. "
+                 "0 means it still stops, but tries that site again next time."),
 
     Setting("company_info_days", "Reuse company info for (days)", "Applying", "int", 30, min=1, max=365,
             help="Company info comes from Claude's memory (it can't browse), so it can be out of date."),

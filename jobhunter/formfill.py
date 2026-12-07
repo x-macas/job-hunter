@@ -51,6 +51,7 @@ PAGES_DIR = DATA_DIR / "formfill-pages"   # form layouts seen (labels only)
 AGAIN_FILE = DATA_DIR / "formfill.again"  # "fill again" for the open window: holds the job id
 SESSION_FILE = DATA_DIR / "formfill-session.json"   # your job-site sign-in, kept only across a restart
 SESSION_MAX_AGE = 3 * 3600
+BLOCKED_FILE = DATA_DIR / "formfill-blocked.json"   # sites that showed the filler a bot check, and when
 SETTLE_WAIT = 8         # seconds: ask Claude even if the page keeps changing
 STOP = [False]          # set when the website asks this helper to close its window
 HEADLESS = False        # tests run the window without showing it
@@ -276,6 +277,95 @@ def start(job_id: int) -> None:
     log = open(LOG, "a")
     subprocess.Popen([sys.executable, "-B", "-m", "jobhunter.formfill", str(int(job_id))], cwd=PROJECT_DIR,
                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+# ---------- bot checks: the filler never tries to get past one ----------
+# A page that is only a bot check: a block notice ("We detected unusual activity", "Access to this page has been
+# denied", "You have been blocked") or a check to pass first ("Verify you are human", "Press & Hold",
+# "Checking your browser"). The filler stops touching that site, and leaves it alone for a while (Settings).
+BOT_CHECK = re.compile(
+    r"detected\s+unusual\s+(activity|traffic)|unusual\s+traffic\s+from\s+your|automated\s*\(?\s*bot\s*\)?\s*activity|"
+    r"access\s+to\s+this\s+page\s+has\s+been\s+denied|you(\s+have|['’]ve)\s+been\s+blocked|"
+    r"why\s+have\s+i\s+been\s+blocked|request\s+(was\s+)?blocked|request\s+unsuccessful|incapsula\s+incident|"
+    r"pardon\s+our\s+interruption|you\s+don['’]?t\s+have\s+permission\s+to\s+access|"
+    r"(verify|confirm)\s+(that\s+)?you\s+are\s+(a\s+)?human|are\s+you\s+a\s+(robot|human)|\bi['’]?m\s+not\s+a\s+robot|"
+    r"press\s*(&|and)\s*hold|checking\s+(if\s+the\s+site\s+connection\s+is\s+secure|your\s+browser)|"
+    r"(quick|complete\s+the)\s+security\s+check|please\s+enable\s+(js|javascript)\s+and\s+disable\s+any\s+ad\s*blocker",
+    re.I)
+IP_ADDRESS = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b")
+# Only reads the page: its title, its words and how many boxes it shows. Nothing is clicked or marked.
+BOT_CHECK_JS = r"""() => {
+  const text = document.body ? (document.body.innerText || '') : '';
+  const seen = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const boxes = [...document.querySelectorAll('input:not([type=hidden]), textarea, select')].filter(seen).length;
+  const captcha = !!document.querySelector('iframe[src*="captcha-delivery.com"]');   // a DataDome block page
+  return {title: document.title || '', text: text.slice(0, 3000), size: text.length, boxes, captcha};
+}"""
+
+
+def bot_check(info) -> str:
+    """The bot check's own words, when the page is nothing but a bot check (a short page with almost no
+    boxes). Else "". A real form that has a captcha box somewhere has many boxes, so it isn't one."""
+    if not isinstance(info, dict) or int(info.get("boxes") or 0) > 2 or int(info.get("size") or 0) > 6000:
+        return ""
+    for part in (info.get("text"), info.get("title")):
+        text = IP_ADDRESS.sub("your IP", " ".join(str(part or "").split()))
+        m = BOT_CHECK.search(text)
+        if m:
+            start = max(text.rfind(c, 0, m.start()) for c in ".!?") + 1
+            ends = [i for c in ".!?" if (i := text.find(c, m.end())) >= 0]
+            return text[start:min(ends) + 1 if ends else len(text)].strip()[:160]
+    return "a captcha page" if info.get("captcha") else ""
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _checks_seen() -> dict:
+    try:
+        data = json.loads(BLOCKED_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def blocked_sites(days: int) -> dict:
+    """What showed the filler a bot check in the last `days` days: {site or "job:<id>": {"at", "where", "said"}}."""
+    cutoff = time.time() - max(0, int(days)) * 86400
+    return {k: v for k, v in _checks_seen().items() if float(v.get("at") or 0) > cutoff}
+
+
+def note_bot_check(keys: list[str], where: str, said: str) -> None:
+    """Write down that the site `where` showed the filler a bot check (keys: that site, and the job that led there)."""
+    data = _checks_seen()
+    for k in dict.fromkeys(k for k in keys if k):
+        data[k] = {"at": time.time(), "where": where, "said": said[:200]}
+    newest = sorted(data.items(), key=lambda kv: float(kv[1].get("at") or 0))[-300:]
+    write_private_file(BLOCKED_FILE, json.dumps(dict(newest), indent=1).encode())
+
+
+def blocked_for(job, days: int) -> dict | None:
+    """The bot check that keeps the filler away from this job's form, if there is one."""
+    seen = blocked_sites(days)
+    for k in (f"job:{job['id']}", _host(form_url(job)), _host(job["url"] or ""), _host(job["apply_url"] or "")):
+        if k and k in seen:
+            at = float(seen[k]["at"])
+            return {"at": at, "until": at + max(0, int(days)) * 86400, "where": seen[k].get("where") or k,
+                    "said": seen[k].get("said") or ""}
+    return None
+
+
+def blocked_note(b: dict) -> str:
+    said = f' ("{b["said"]}")' if b.get("said") else ""
+    return (f"On {time.strftime('%d %b', time.localtime(b['at']))}, {b['where']} showed the form filler a bot "
+            f"check{said}. The filler doesn't try to get past these, so it won't open this form again until "
+            f"{time.strftime('%d %b', time.localtime(b['until']))}. Press Open job page and fill it in yourself, "
+            "in your own browser.")
 
 
 # ---------- deciding what goes in each box (no browser needed) ----------
@@ -2073,7 +2163,7 @@ def _ai_key(f: dict) -> tuple:
 def run(job_id: int) -> str:
     from playwright.sync_api import sync_playwright
 
-    from . import cover, profile_store, settings_store, tailor
+    from . import activity, cover, profile_store, settings_store, tailor
     from .config import DB_PATH, make_private_dirs
     from .db import connect
     make_private_dirs()
@@ -2085,6 +2175,11 @@ def run(job_id: int) -> str:
     if not url.startswith("https://"):
         return "The job link isn't a normal https link, so the form wasn't opened."
     s = settings_store.get_all(conn)
+    check_days = int(s["form_bot_check_days"])
+    known = blocked_for(job, check_days)
+    if known:                 # the website doesn't start it then either
+        conn.close()
+        return blocked_note(known)
     prof = profile_store.get_all(conn)
     note = cover.get(conn, job_id) or cover.usual(conn, job)
     cover_file, cover_problem = None, ""
@@ -2136,6 +2231,37 @@ def run(job_id: int) -> str:
         want_here: dict = {}       # per frame: also room for the blocks the site filled with other things
         block_clicks, block_seen = {}, {}
         no_replace: set = set()    # boxes this window already put your Profile into once (see plan)
+        checks: dict[str, str] = {}   # sites that showed a bot check in this window: site -> its words
+
+        def touch_ok(pg) -> bool:
+            """May the filler touch this page? Never a site that showed it a bot check (now, or not long ago):
+            it doesn't try to get past one, it leaves that page for you."""
+            host = _host(pg.url)
+            if not host:
+                return True                       # an empty window
+            if host in checks or (check_days and host in blocked_sites(check_days)):
+                return False
+            try:
+                said = bot_check(pg.main_frame.evaluate(BOT_CHECK_JS))
+            except Exception:
+                return False                      # the page is changing: look again next time
+            if said:
+                checks[host] = said
+                note_bot_check([host, f"job:{job_id}"], host, said)
+                activity.log(conn, "apply", f"Form filler stopped: {host} showed a bot check "
+                                            f"({job['title']} at {job['company']}).")
+                state["new_check"] = True
+                return False
+            return True
+
+        def frame_ok(frame, seen: dict) -> bool:
+            try:
+                pg = frame.page
+            except Exception:
+                return False
+            if id(pg) not in seen:
+                seen[id(pg)] = touch_ok(pg)
+            return seen[id(pg)]
 
         def keep(fid, fields, actions, un, missed, page_url):
             """Write down how each box went (for the Apply page and the layout file)."""
@@ -2177,6 +2303,8 @@ def run(job_id: int) -> str:
             totals["seen_now"] = 0
             got = 0
             for pi, pg in enumerate([p for p in ctx.pages if not p.is_closed()]):
+                if not touch_ok(pg):
+                    continue
                 page_url = pg.url.split("?")[0][:200]
                 for fi, frame in enumerate(pg.frames):   # some forms sit inside a frame (Greenhouse on a company site)
                     for miss in NO_MATCH:
@@ -2257,11 +2385,11 @@ def run(job_id: int) -> str:
 
         def claude_round() -> int:
             """Ask Claude about the boxes still empty on a page that has stopped changing."""
-            by_frame = {}
+            by_frame, pages_ok = {}, {}
             for key, (frame, f) in list(pending.items()):
                 asked_ids.add(key)
                 try:
-                    f = _still_empty(frame, f)
+                    f = _still_empty(frame, f) if frame_ok(frame, pages_ok) else None
                 except Exception:
                     f = None              # the page moved on
                 if f is not None:
@@ -2277,11 +2405,11 @@ def run(job_id: int) -> str:
                     ai_problem[0] = ""
                 except ai.AIError as e:
                     ai_problem[0] = f" Claude couldn't help this time: {e}"
-            got = 0
+            got, pages_ok = 0, {}       # look again: Claude takes a while, and the page may have changed
             for frame, fs in by_frame.items():
                 acts = [a for f in fs if (ans := ai_cache.get(_ai_key(f)))
                         and (a := formai.to_action(f, *ans, _pick_option))]
-                if not acts:
+                if not acts or not frame_ok(frame, pages_ok):
                     continue
                 try:
                     n, missed = apply_actions(frame, fs, acts)
@@ -2308,7 +2436,17 @@ def run(job_id: int) -> str:
             ok_files = [n for n, ok in files.items() if ok]
             bad_files = [n for n, ok in files.items() if not ok]
             ticked_now = list(dict.fromkeys(ticked))
-            msg = (f"Filled {totals['filled']} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
+            until = time.strftime("%d %b", time.localtime(time.time() + check_days * 86400))
+            stops = "".join(f"{host} showed a bot check (\"{said}\"), so the filler stopped there and didn't touch "
+                            "that page. It doesn't try to get past these. Close the filler's window and fill this "
+                            "form in your own browser" + (f" (the filler leaves {host} alone until {until})"
+                                                         if check_days else "") + ". "
+                            for host, said in checks.items())
+            if stops and not totals["filled"]:
+                msg = stops.strip()
+                cover.put(conn, job_id, msg, "fill_log")
+                return msg
+            msg = stops + (f"Filled {totals['filled']} boxes (last at {time.strftime('%d %b, %I:%M %p')})."
                    + (f" Claude filled {len(by_ai)} of them (yellow outline, check these): {'; '.join(by_ai[:8])}"
                       + (" and more." if len(by_ai) > 8 else ".") if by_ai else "")
                    + (f" Ticked for you (read them first): {'; '.join(t[:80] for t in ticked_now[:4])}."
@@ -2330,8 +2468,10 @@ def run(job_id: int) -> str:
             by_frame: dict = {}
             for key, (frame, label, reason) in list(why_boxes.items()):
                 by_frame.setdefault(frame, []).append((key, label, reason))
-            empty = []
+            empty, pages_ok = [], {}
             for frame, items in by_frame.items():
+                if not frame_ok(frame, pages_ok):
+                    continue
                 try:
                     now = {f["id"]: f for f in frame.evaluate(READ_FIELDS_JS, {"prefix": "jhq", "all": True,
                                                                                "mark": False})}
@@ -2358,6 +2498,8 @@ def run(job_id: int) -> str:
             head = (f"Filled {totals['filled']} boxes"
                     + (f", {by_ai} of them by Claude (yellow outline: please check)" if by_ai else "") + ".")
             for pg in [p for p in ctx.pages if not p.is_closed()]:
+                if not frame_ok(pg.main_frame, pages_ok):
+                    continue
                 try:
                     pg.main_frame.evaluate(PANEL_JS, {"head": head, "empty": list(dict.fromkeys(empty))[:15]})
                 except Exception:
@@ -2402,7 +2544,7 @@ def run(job_id: int) -> str:
                 if pending and (settled or again):
                     got += claude_round()
                     state["pending_since"] = None
-                if got or again:
+                if got or again or state.pop("new_check", False):
                     msg = note_it()
                     show_review()
         finally:
