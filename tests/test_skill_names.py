@@ -200,3 +200,44 @@ def test_known_other_names_are_tried_right_away(tmp_path, monkeypatch):
         assert pills == ["Payment Gateways", "Java (Programming Language)", "User Authentication"]
         assert missed == [] and asked == []                  # all known: Claude wasn't asked again
         browser.close()
+
+
+def pointed_page(with_box: bool) -> str:
+    """A Workday skills list where the first result (the one the keyboard is on) says aria-selected
+    without being chosen, like Uniphore's (8 Dec): the filler thought those skills were already in."""
+    tick = "`<input type=\"checkbox\" ${on ? 'checked' : ''}>`" if with_box else "''"
+    return NO_ECHO_PAGE.replace("""    row.setAttribute('aria-selected', String(on));
+    row.innerHTML = `<div data-automation-id="promptLeafNode"><input type="checkbox" ${on ? 'checked' : ''}>` +""",
+                                f"""    row.setAttribute('aria-selected', String(on || list.children.length === 0));
+    row.innerHTML = `<div data-automation-id="promptLeafNode">` + {tick} +""").replace(
+        "row.setAttribute('aria-selected', String(!have)); row.querySelector('input').checked = !have;",
+        "row.setAttribute('aria-selected', String(!have)); if (row.querySelector('input')) row.querySelector('input').checked = !have;")
+
+
+@browser_needed
+@pytest.mark.parametrize("with_box", [True, False])
+def test_a_pointed_at_choice_is_still_clicked(tmp_path, monkeypatch, with_box):
+    from playwright.sync_api import sync_playwright
+    html = pointed_page(with_box)
+    assert "list.children.length === 0" in html
+    f = tmp_path / "pointed.html"
+    f.write_text(html)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(f.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        actions, _, _ = formfill.plan(fields, {"form_skills": "Java, CSS"}, [], "", "Acme", "SDE", 0.6, False)
+        formfill.PICK_LOG.clear()
+        n, missed = formfill.apply_actions(page.main_frame, fields, actions)
+        pills = lambda: page.eval_on_selector_all("#sk-picks [data-automation-label]",
+                                                  "els => els.map(e => e.getAttribute('data-automation-label'))")
+        assert pills() == ["Java (Programming Language)", "CSS"] and missed == []
+        assert [p["how"] for p in formfill.PICK_LOG] == ["click", "click"]
+        # already in the box: never clicked again (that would take it off)
+        sk = next(a for a in actions if a["kind"] == "skills")
+        formfill.PICK_LOG.clear()
+        added, _ = formfill._add_skills(page.main_frame, page.locator(f'[data-jh="{sk["id"]}"]'), ["Java"], True)
+        assert added == ["Java"] and pills() == ["Java (Programming Language)", "CSS"]
+        assert [p["how"] for p in formfill.PICK_LOG] == ["was there"]
+        browser.close()

@@ -1226,8 +1226,15 @@ PICK_JS = r"""
   const OPEN = '[data-popper-placement], [visibility="opened"], [data-automation-id="activeListContainer"]';
   const NONE = /^no (items|results?|matches|options)( found)?\.?$/i;
   const words = el => (el.getAttribute('data-automation-label') || text(el)).replace(/\s+/g, ' ').trim();
-  const isOn = row => row.getAttribute('aria-selected') === 'true' || row.getAttribute('aria-checked') === 'true' ||
-    !!row.querySelector('input[type=checkbox]:checked, input[type=radio]:checked, [aria-checked="true"], [aria-selected="true"]');
+  // Chosen already? A row's own tick box says it best: on some Workday sites the row the keyboard or
+  // the mouse is on also says aria-selected, without being chosen.
+  const tickOf = row => row.querySelector('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]');
+  const isOn = row => {
+    const t = tickOf(row);
+    if (t) return t.matches('input') ? t.checked : t.getAttribute('aria-checked') === 'true';
+    return row.getAttribute('aria-selected') === 'true' || row.getAttribute('aria-checked') === 'true' ||
+      !!row.querySelector('[aria-checked="true"], [aria-selected="true"]');
+  };
   // The part of a choice a person clicks: its words, not the empty end of a wide row
   const wordsOf = (row, t) => {
     let el = row.matches('[data-automation-label]') ? row : (row.querySelector('[data-automation-label]') || row);
@@ -1246,7 +1253,7 @@ PICK_JS = r"""
     target.setAttribute('data-jh-opt', id);
     const tick = row.querySelector('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]');
     if (tick) tick.setAttribute('data-jh-optbox', id);
-    out.push({id, text: t, selected: isOn(row), open: !!row.closest(OPEN)});
+    out.push({id, text: t, selected: isOn(row), box: !!tickOf(row), open: !!row.closest(OPEN)});
   };
   deep('[role="option"], [data-automation-id="menuItem"], [data-automation-id="promptLeafNode"], ' +
        '[data-automation-id="promptOption"]').forEach(el => {
@@ -1271,13 +1278,17 @@ PICK_JS = r"""
     add(row, t, wordsOf(row, t));
   });
   const opened = out.filter(o => o.open);
-  return {opts: (opened.length ? opened : out).map(o => ({id: o.id, text: o.text, selected: o.selected})), none};
+  return {opts: (opened.length ? opened : out).map(o => ({id: o.id, text: o.text, selected: o.selected, box: o.box})), none};
 }"""
 _pick_round = [0]
 LAST_PICK = [""]   # the text of the choice clicked last (what really went into a drop-down)
 LAST_NONE = [False]   # the open list said "No Items." the last time we looked
 LAST_FAIL = [""]      # why the last pick failed: "not found" in the list, or "not kept" by the site
 LAST_ALREADY = [False]   # the last pick was already chosen before (nothing was clicked)
+LAST_HOW = [""]          # what made the last pick take: a click on its words, its tick box, or a full press
+# Picks that went in and how (the choice's name and the way it took), for the layout file: if a site
+# says a pick took when it didn't, the next fix can see which way it was.
+PICK_LOG: list[dict] = []
 SKILL_HELP = [None]   # run() puts Claude's other-names finder here (formai.skill_names), when Settings allow
 SKILL_WIDER = [True]  # also a wider skill that is true for you, when no other name is in their list (Settings)
 LAST_SEEN = [0]       # how many choices showed up when the last pick found no match
@@ -1312,13 +1323,16 @@ el => {
                       el.closest('[data-automation-id="multiSelectContainer"]'))};
 }"""
 
-# Where a choice stands after a click: gone (its list closed), on (ticked or selected), or still there.
+# Where a choice stands after a click: gone (its list closed), ticked (its own tick box is ticked),
+# on (the row says selected, and has no tick box: on Workday that can also mean "pointed at"), or there.
 OPT_STATE_JS = """id => {
   const e = document.querySelector(`[data-jh-opt="${id}"]`);
   if (!e || !e.isConnected || !(e.offsetWidth || e.offsetHeight || e.getClientRects().length)) return 'gone';
   const row = e.closest('[role="option"], [data-automation-id="menuItem"]') || e;
+  const t = row.querySelector('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]');
+  if (t) return (t.matches('input') ? t.checked : t.getAttribute('aria-checked') === 'true') ? 'ticked' : 'there';
   return row.getAttribute('aria-selected') === 'true' || row.getAttribute('aria-checked') === 'true' ||
-         !!row.querySelector('input:checked, [aria-checked="true"], [aria-selected="true"]') ? 'on' : 'there';
+         !!row.querySelector('[aria-checked="true"], [aria-selected="true"]') ? 'on' : 'there';
 }"""
 
 # A full press on a choice's words (pointer down, mouse down, up, click), for lists that ignore a plain click.
@@ -1392,8 +1406,9 @@ def _took(frame, opt_id: str, pick: str, before: dict | None, verify) -> bool:
     except Exception:
         state = "gone"
     special = bool(re.search(r"[+#]", pick))
-    if state == "on" and not special:
-        return True
+    workday = bool(before and before.get("workday"))
+    if not special and (state == "ticked" or (state == "on" and not workday)):
+        return True                               # on Workday a row that only says "selected" may just be pointed at
     after = verify() if verify else None
     if before is not None and after is not None:
         want = _norm(pick)
@@ -1405,7 +1420,7 @@ def _took(frame, opt_id: str, pick: str, before: dict | None, verify) -> bool:
             return False                          # Workday shows a pill for every real pick
         if before["own"] and is_placeholder(before["own"]) and is_placeholder(after["own"]):
             return False                          # the drop-down still says "Select One": nothing went in
-    return state in ("gone", "on")
+    return state in ("gone", "on", "ticked")
 
 
 def _took_soon(frame, opt_id: str, pick: str, before, verify, wait_ms: int = 1200) -> bool:
@@ -1424,7 +1439,8 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
     tick box, then try a full press. Stops as soon as it took, because a second click could undo a pick.
     None: the choice was a group that opened its own list (look again for the real choice there)."""
     before = verify() if verify else None
-    LAST_FAIL[0] = ""
+    workday = bool(before and before.get("workday"))
+    LAST_FAIL[0], LAST_HOW[0] = "", "click"
     frame.locator(f'[data-jh-opt="{cand["id"]}"]').first.click(timeout=3000)
     if verify is None:
         return True
@@ -1434,19 +1450,21 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
         state = frame.evaluate(OPT_STATE_JS, cand["id"])
     except Exception:
         state = "gone"
-    if state == "gone" and before is not None and before.get("workday"):
+    if state == "gone" and workday:
         return None                  # a group ("Job Board >") opened its own list, or the list closed
-    if state == "on":
+    if state == "ticked" or (state == "on" and not workday):
         LAST_FAIL[0] = "changed"     # picked, but its pill shows another name: another click would undo it
         return False
     tick = frame.locator(f'[data-jh-optbox="{cand["id"]}"]').first
     if tick.count():
+        LAST_HOW[0] = "tick box"
         try:
             tick.click(timeout=1500)
         except Exception:
             tick.dispatch_event("click")
         if _took_soon(frame, cand["id"], pick, before, verify):
             return True
+    LAST_HOW[0] = "press"
     frame.evaluate(NO_SUBMIT_JS)
     frame.evaluate(PRESS_JS, cand["id"])
     return _took_soon(frame, cand["id"], pick, before, verify)
@@ -1468,15 +1486,22 @@ def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, 
         pick = next((p for p in picks if p is not None), None)
         if pick is not None:
             cand = cands[texts.index(pick)]
-            if cand.get("selected"):                 # already chosen: clicking it again would undo it
-                LAST_PICK[0], LAST_ALREADY[0] = pick, True
-                return True
+            if cand.get("selected"):
+                # Already chosen: clicking it again would undo it. But a Workday row with no tick box that
+                # says "selected" while the box has no pill of that name is only pointed at: click it.
+                now = verify() if verify and not cand.get("box") else None
+                if now is None or not now.get("workday") or any(
+                        _norm(p) == _norm(pick) for p in (now.get("pills") or []) + (now.get("everywhere") or [])):
+                    LAST_PICK[0], LAST_ALREADY[0] = pick, True
+                    PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": "was there"})
+                    return True
             try:
                 took = _click_choice(frame, cand, pick, verify)
             except Exception:
                 took = None                          # the list changed under the click: look again
             if took:
                 LAST_PICK[0] = pick
+                PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": LAST_HOW[0]})
                 return True
             if took is False:
                 try:
@@ -1570,8 +1595,10 @@ def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None, 
     return False
 
 
-SKILL_FILLER = re.compile(r"\b(programming\s+languages?|programming|languages?|frameworks?|library|libraries|"
-                          r"software|database|db|tools?)\b")
+# Words a list adds to a skill's name ('Java Programming', 'MySQL Database'). Not 'framework' or 'tools':
+# 'CSS Framework' is not CSS.
+SKILL_FILLER = re.compile(r"\b(programming\s+languages?|programming|languages?|library|libraries|"
+                          r"software|database|db)\b")
 VENDOR = re.compile(r"^(google|microsoft|amazon|apache|oracle)\s+")
 
 
@@ -1611,12 +1638,16 @@ def pick_skill(skill: str, options: list[str], terms: list[str] | None = None) -
         if _norm(o) == want:
             return o
     names = [skill] + (terms or [])
-    keys = {_skill_key(t) for t in names} - {""}
+    plains = {_plain_name(t) for t in names} - {""}
     for o in options:                        # 'Java (Programming Language)', 'Google Firebase'
-        if _skill_key(o) in keys:
+        if _plain_name(o) in plains:
             return o
+    keys = {_skill_key(t) for t in names} - {""}
     shorts = {_norm(t) for t in names} | keys
-    return next((o for o in options if _paren_short(o, shorts)), None)
+    for o in options:                        # 'Cascading Style Sheets (CSS)' for CSS
+        if _paren_short(o, shorts):
+            return o
+    return next((o for o in options if _skill_key(o) in keys), None)    # 'Java Programming', 'HTML5'
 
 
 def _plain_name(text: str) -> str:
@@ -2410,6 +2441,10 @@ def run(job_id: int) -> str:
                                            "choices": miss["choices"], "page": page_url}
                                           | ({"not_kept": miss["not_kept"]} if miss.get("not_kept") else {}))
                     NO_MATCH.clear()
+                    for p in PICK_LOG:
+                        seen_boxes.append({"kind": "picked", "label": ", ".join(p["wanted"])[:200],
+                                           "choice": p["choice"][:150], "how": p["how"], "page": page_url})
+                    PICK_LOG.clear()
                     for kind in add_blocks(frame, want_here.get(id(frame), want_blocks), block_clicks, block_seen):
                         seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})", "page": page_url})
                     try:
@@ -2556,7 +2591,7 @@ def run(job_id: int) -> str:
                    + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "
                       "as soon as they show up." if totals["filled"] < 3 and sum(
-                          1 for b in seen_boxes if b.get("kind") not in ("no-match", "addbutton", "claude")) < 3
+                          1 for b in seen_boxes if b.get("kind") not in ("no-match", "picked", "addbutton", "claude")) < 3
                       else ""))
             cover.put(conn, job_id, "\n".join(dict.fromkeys(still + extra)), "unanswered")
             cover.put(conn, job_id, msg, "fill_log")
