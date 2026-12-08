@@ -121,7 +121,7 @@ def test_workday_like_form(tmp_path):
         actions, unanswered, _ = formfill.plan(fields, PROFILE, [], "", "Acme", "SDE", 0.6, True, resume)
         filled, missed = formfill.apply_actions(page, fields, actions)
         assert unanswered == []                        # job 2 has no location: left empty, not required
-        assert missed == ["Type to Add Skills (not in their list: OOP)"]
+        assert missed == ["Type to Add Skills (couldn't add these, their list doesn't have them: OOP. They're on your resume)"]
         assert page.inner_text("#skills").split("\n") == ["C++", "Java", "React", "Node.js", "SQL"]
         assert page.eval_on_selector("#cvfile", "e => e.files.length") == 1   # "Upload a file" under Resume/CV
         assert page.inner_text("#languageSelectorButton") == "English"
@@ -281,7 +281,7 @@ def test_presses_add_and_reads_checkbox_results(tmp_path):
         assert [page.input_value(f"#jt{n}") for n in (1, 2, 3)] == ["Data Trainer", "Software Engineer", "Intern"]
         assert page.input_value("#jc3") == "Gamma" and page.input_value("#gpa1") == "7.1"
         assert page.inner_text("#skills").split("\n") == ["C++", "Java"]
-        assert missed == ["Type to Add Skills (not in their list: Go)"]   # the upload counted as done
+        assert missed == ["Type to Add Skills (couldn't add these, their list doesn't have them: Go. They're on your resume)"]   # the upload counted as done
         assert "Ravi_Kumar_Verma_Resume.pdf uploaded" in page.inner_text("#uploaded")
         assert page.title() == ""
         browser.close()

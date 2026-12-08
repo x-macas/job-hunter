@@ -1277,6 +1277,8 @@ _pick_round = [0]
 LAST_PICK = [""]   # the text of the choice clicked last (what really went into a drop-down)
 LAST_NONE = [False]   # the open list said "No Items." the last time we looked
 LAST_FAIL = [""]      # why the last pick failed: "not found" in the list, or "not kept" by the site
+SKILL_HELP = [None]   # run() puts Claude's other-names finder here (formai.skill_names), when Settings allow
+SKILL_WIDER = [True]  # also a wider skill that is true for you, when no other name is in their list (Settings)
 LAST_SEEN = [0]       # how many choices showed up when the last pick found no match
 # Choices seen for questions that found no match: saved in the layout file so the filler can learn them.
 NO_MATCH: list[dict] = []
@@ -1576,19 +1578,52 @@ def _skill_key(text: str) -> str:
     return " ".join(n.split())
 
 
+def _is_short_for(short: str, name: str) -> bool:
+    """'SQL' is short for 'Structured Query Language', 'JWT' for 'JSON Web Token'. 'Java' is not short
+    for 'Processing', and 'Java' isn't short for 'JavaFX' (a short name comes from 2 or more words)."""
+    s = re.sub(r"[^a-z0-9]", "", short.lower())
+    words = [w for w in _norm(name).split() if w not in ("and", "of", "the", "for")]
+    letters = "".join(words)
+    if len(words) < 2 or not s or s[0] != letters[:1] or len(s) * 2 > len(letters):
+        return False
+    rest = iter(letters)
+    return all(ch in rest for ch in s)         # its letters, in order
+
+
+def _paren_short(option: str, names: set) -> bool:
+    """'Structured Query Language (SQL)' for 'SQL': the part in brackets is a short name of the rest."""
+    paren = re.search(r"\(([^)]*)\)", option)
+    return bool(paren) and _norm(paren.group(1)) in names and _is_short_for(paren.group(1), option[:paren.start()])
+
+
 def pick_skill(skill: str, options: list[str], terms: list[str] | None = None) -> str | None:
     """The option that really is this skill (terms: its other names, see _skill_names), or None.
-    Never a look-alike, and never 'C STL' for 'C++ STL'."""
+    Never a look-alike, never 'C STL' for 'C++ STL', and never 'Processing (Java)' for 'Java'."""
     want = _norm(skill)
     for o in options:
         if _norm(o) == want:
             return o
-    keys = {_skill_key(t) for t in [skill] + (terms or [])} - {""}
-    for o in options:
-        paren = re.search(r"\(([^)]*)\)", o)
-        if _skill_key(o) in keys or (paren and _norm(paren.group(1)) in {want} | keys):
+    names = [skill] + (terms or [])
+    keys = {_skill_key(t) for t in names} - {""}
+    for o in options:                        # 'Java (Programming Language)', 'Google Firebase'
+        if _skill_key(o) in keys:
             return o
-    return None
+    shorts = {_norm(t) for t in names} | keys
+    return next((o for o in options if _paren_short(o, shorts)), None)
+
+
+def _plain_name(text: str) -> str:
+    """For comparing skill names exactly: 'Google Firebase' -> 'firebase', 'JSON Web Token (JWT)' ->
+    'json web token', 'Payment Gateways' -> 'payment gateway'. Unlike _skill_key, 'CSS Framework' stays
+    'css framework' (it isn't 'CSS')."""
+    n = VENDOR.sub("", _norm(re.sub(r"\([^)]*\)", " ", text))).strip()
+    return re.sub(r"(?<=\w{3})s$", "", n)
+
+
+def _is_named(name: str, option: str) -> bool:
+    """Is this option exactly the skill `name` (one of the other names Claude gave)?"""
+    n = _plain_name(name)
+    return bool(n) and (_plain_name(option) == n or _paren_short(option, {_norm(name)}))
 
 
 def _school_names(pv: dict) -> list[str]:
@@ -1663,21 +1698,25 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | Non
     except Exception:
         pass
     field = _typing_target(frame, box, box_id)
+
+    def search(term: str, wanted: str, picker, wait_ms: int, wait_empty_ms: int) -> bool:
+        stale = {c["text"] for c in _choices(frame)}    # the last search's list, still showing
+        field.fill(term[:60], timeout=3000)
+        frame.wait_for_timeout(500)
+        if enter_ok:
+            frame.evaluate(NO_SUBMIT_JS)
+            field.press("Enter")
+        return _choose(frame, [wanted], wait_ms=wait_ms if enter_ok else 0, verify=verify,
+                       wait_empty_ms=wait_empty_ms if enter_ok else 0, stale=stale, picker=picker)
+
     for skill in skills[:80]:
         ok, why = False, ""
         for attempt in (1, 2):                     # a second go only if the box was drawn again mid-way
             try:
                 for term in _skill_terms(skill):
-                    stale = {c["text"] for c in _choices(frame)}    # the last search's list, still showing
-                    field.fill(term[:60], timeout=3000)
-                    frame.wait_for_timeout(500)
-                    if enter_ok:
-                        frame.evaluate(NO_SUBMIT_JS)
-                        field.press("Enter")
                     # A skill that isn't in their list can take a few seconds to show up (to add as your own)
-                    if _choose(frame, [skill], wait_ms=3000 if enter_ok else 0, verify=verify,
-                               wait_empty_ms=6000 if enter_ok else 0, stale=stale,
-                               picker=lambda texts, sk=skill: pick_skill(sk, texts, _skill_names(sk))):
+                    if search(term, skill, lambda texts, sk=skill: pick_skill(sk, texts, _skill_names(sk)),
+                              3000, 6000):
                         ok = True
                         if picked is not None:
                             picked.append(skill if _norm(LAST_PICK[0]) == _norm(skill)
@@ -1697,6 +1736,34 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | Non
             refused.append(skill)
         else:
             not_found.append(skill)
+
+    # Not in their list, and this site doesn't take your own: look for the other names their list may use
+    # ('JSON Web Token' for 'JWT Authentication'), then (Settings) a wider skill that is true for you
+    # ('Payment Gateways' for 'Razorpay'). Claude only gives names; only an option with exactly one of
+    # those names is picked, never a look-alike.
+    if not_found and SKILL_HELP[0] is not None:
+        try:
+            more = SKILL_HELP[0](list(not_found)) or {}
+        except Exception:
+            more = {}
+        for skill in list(not_found):
+            got = more.get(skill) or {}
+            names = list(got.get("same") or []) + (list(got.get("wider") or []) if SKILL_WIDER[0] else [])
+            for name in names:
+                now = verify() or {}
+                if any(_is_named(name, p) for p in now.get("pills") or []):
+                    continue                           # already in the box (another of your skills)
+                try:
+                    ok = search(name, name, lambda texts, nm=name: next((o for o in texts if _is_named(nm, o)), None),
+                                2500, 2500)
+                except Exception:
+                    field, ok = _typing_target(frame, box, box_id), False
+                if ok:
+                    not_found.remove(skill)
+                    added.append(skill)
+                    if picked is not None:
+                        picked.append(f"{skill} (as {LAST_PICK[0]})")
+                    break
     try:
         field.fill("", timeout=2000)
     except Exception:
@@ -2056,8 +2123,8 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
                     missed.append(f"{a['label']} (this site's skill box turns '+' into a space, so "
                                   f"{', '.join(cant)} would be saved wrong: left out, it's on your resume)")
                 if [s for s in not_found if s not in cant]:
-                    missed.append(f"{a['label']} (not in their list: "
-                                  f"{', '.join([s for s in not_found if s not in cant][:8])})")
+                    missed.append(f"{a['label']} (couldn't add these, their list doesn't have them: "
+                                  f"{', '.join(s for s in not_found if s not in cant)}. They're on your resume)")
                 continue
             if a["kind"] == "radio":
                 idx = by_id[a["id"]]["options"].index(a["value"])
@@ -2151,7 +2218,7 @@ def _typed_entry(a: dict, f: dict) -> dict:
     how = (a.get("from") or "") + (" (replaced what the site had)" if a.get("replace") else "") + \
         (" (the closest choice in their list)" if a.get("approx") else "")
     return {"label": " ".join((a.get("label") or "").split())[:120], "section": (f.get("section") or "")[:40],
-            "value": str(value or "")[:200], "from": how}
+            "value": str(value or "")[:3000 if a["kind"] == "skills" else 200], "from": how}
 
 
 def _ai_key(f: dict) -> tuple:
@@ -2180,6 +2247,9 @@ def run(job_id: int) -> str:
     if known:                 # the website doesn't start it then either
         conn.close()
         return blocked_note(known)
+    # Skills a site's list doesn't have: Claude gives other names for them (see _add_skills)
+    SKILL_HELP[0] = (lambda skills: formai.skill_names(skills, s)) if s["form_ai"] else None
+    SKILL_WIDER[0] = bool(s["form_skill_wider"])
     prof = profile_store.get_all(conn)
     note = cover.get(conn, job_id) or cover.usual(conn, job)
     cover_file, cover_problem = None, ""
@@ -2548,6 +2618,7 @@ def run(job_id: int) -> str:
                     msg = note_it()
                     show_review()
         finally:
+            SKILL_HELP[0] = None
             _save_session(ctx)
             try:
                 ctx.close()

@@ -209,7 +209,12 @@ SETTINGS = [
     Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
             "sonnet answers better; haiku is faster and uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
-    Setting("form_bot_check_days", "After a site shows the form filler a bot check, leave it alone for (days)",
+    Setting("form_skill_wider", "When a skill isn't in a site's skill list, add a wider skill that's true for you",
+            "Applying", "bool", True,
+            "Like \"Payment Gateways\" for Razorpay, or \"Web Hosting\" for Netlify. First the filler looks for "
+            "other names of the same skill (\"JSON Web Token\" for JWT). The Apply page shows each one as "
+            "\"Razorpay (as Payment Gateways)\". Needs Claude for forms to be on."),
+    Setting("form_bot_check_days","After a site shows the form filler a bot check, leave it alone for (days)",
             "Applying", "int", 30, min=0, max=365,
             help="A bot check is a page like \"We detected unusual activity\" or \"Verify you are human\". The filler "
                  "never tries to get past one: it stops, and you fill that form in your own browser. "

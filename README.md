@@ -147,7 +147,12 @@ It never presses Next or Submit. The aim is every box filled; I read them and re
    A wide word alone ("Engineering") never picks anything. Some skill boxes (Mastercard's) turn a '+' into
    a space, so "C++ STL" would be saved as "C STL": there, a skill with a '+' only goes in under its real
    name from their list, or by another name of the same skill ("Standard Template Library"), else it's
-   left out and the Apply page says why.
+   left out and the Apply page says why. Other sites (Uniphore's) only take skills from their own list.
+   For a skill that isn't in it, Claude gives other names of the same skill ("JSON Web Token" for "JWT
+   Authentication") and, when none of those is there, a wider skill that's true for me ("Payment Gateways"
+   for Razorpay; Settings can turn this off). Only an entry with exactly one of those names is picked, never
+   a look-alike ("Processing (Java)" is not Java). The Apply page shows them as "Razorpay (as Payment
+   Gateways)" and lists every skill that still couldn't go in.
 7. **Bot checks are respected.** If a page is only a bot check ("We detected unusual activity", "Verify you
    are human", "Press & Hold", "Access to this page has been denied"), the filler stops at once. It doesn't
    type, click or mark anything on that page, and it never tries to get past the check. The Apply page says
