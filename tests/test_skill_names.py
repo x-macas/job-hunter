@@ -52,6 +52,7 @@ def test_claude_is_asked_once_per_skill(monkeypatch):
     assert formai.SKILL_NAMES_FILE.stat().st_mode & 0o777 == 0o600
     again = formai.skill_names(["Razorpay", "JWT Authentication"], {})
     assert again == got and len(calls) == 1                          # kept: not asked again
+    assert formai.skill_names(["Netlify"], {}, ask=False) == {} and len(calls) == 1   # only what it knows
     formai.skill_names(["Razorpay", "Vite"], {})
     assert len(calls) == 2 and "Vite" in calls[1] and "Razorpay" not in calls[1]
 
@@ -79,6 +80,7 @@ const SEARCH = {
   'tailwind css': ['CSS Animations', 'CSS Framework', 'CSS Grids'],
   'css framework': ['CSS Framework', 'Blueprint CSS Framework'],
   'radix ui': ['Radian6', 'Radio Link'],
+  'user authentication': ['User Authentication', 'Authentication Tools'],
 };
 let layer = null;
 const close = () => { if (layer) { layer.remove(); layer = null; } };
@@ -120,7 +122,19 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); }, 
 MORE = {"Full-Stack Web Development": {"same": ["Full Stack Development"], "wider": ["Web Development"]},
         "Razorpay": {"same": [], "wider": ["Payment Gateways"]},
         "Radix UI": {"same": [], "wider": []},
-        "Tailwind CSS": {"same": ["Tailwind"], "wider": ["CSS Framework"]}}
+        "Tailwind CSS": {"same": ["Tailwind"], "wider": ["CSS Framework"]},
+        "JWT Authentication": {"same": ["JSON Web Token"], "wider": ["User Authentication"]},
+        "Firebase Authentication": {"same": [], "wider": ["User Authentication"]}}
+
+
+def fake_names(cache: dict, asked: list):
+    """Like formai.skill_names: names it knows, and (ask=True) Claude's names for the rest."""
+    def names(skills, ask=True):
+        if ask:
+            asked.extend(s for s in skills if s not in cache)
+            cache.update({s: MORE[s] for s in skills if s in MORE})
+        return {s: cache[s] for s in skills if s in cache}
+    return names
 
 
 @browser_needed
@@ -128,7 +142,7 @@ MORE = {"Full-Stack Web Development": {"same": ["Full Stack Development"], "wide
 def test_skills_not_in_their_list_go_in_by_other_names(tmp_path, monkeypatch, wider):
     from playwright.sync_api import sync_playwright
     asked = []
-    monkeypatch.setattr(formfill, "SKILL_HELP", [lambda skills: asked.extend(skills) or MORE])
+    monkeypatch.setattr(formfill, "SKILL_HELP", [fake_names({}, asked)])
     monkeypatch.setattr(formfill, "SKILL_WIDER", [wider])
     f = tmp_path / "noecho.html"
     f.write_text(NO_ECHO_PAGE)
@@ -157,4 +171,32 @@ def test_skills_not_in_their_list_go_in_by_other_names(tmp_path, monkeypatch, wi
         assert "Processing (Java)" not in pills and "Web Development" not in pills       # never a look-alike
         assert formfill._typed_entry(sk, {})["value"] == sk["picked"]                  # the whole list is kept
         assert page.title() != "SUBMITTED"
+        browser.close()
+
+
+@browser_needed
+def test_known_other_names_are_tried_right_away(tmp_path, monkeypatch):
+    """Names Claude gave before are tried as soon as a skill isn't found (you see it go in), and a name
+    already in the box covers the next skill too (no second pill, no second search)."""
+    from playwright.sync_api import sync_playwright
+    asked = []
+    cache = {s: MORE[s] for s in ("Razorpay", "JWT Authentication", "Firebase Authentication")}
+    monkeypatch.setattr(formfill, "SKILL_HELP", [fake_names(cache, asked)])
+    f = tmp_path / "noecho.html"
+    f.write_text(NO_ECHO_PAGE)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(f.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        prof = {"form_skills": "Razorpay, Java, JWT Authentication, Firebase Authentication"}
+        actions, _, _ = formfill.plan(fields, prof, [], "", "Acme", "SDE", 0.6, False)
+        n, missed = formfill.apply_actions(page.main_frame, fields, actions)
+        pills = page.eval_on_selector_all("#sk-picks [data-automation-label]",
+                                          "els => els.map(e => e.getAttribute('data-automation-label'))")
+        sk = next(a for a in actions if a["kind"] == "skills")
+        assert sk["picked"] == ("Razorpay (as Payment Gateways), Java (as Java (Programming Language)), "
+                                "JWT Authentication (as User Authentication), Firebase Authentication (as User Authentication)")
+        assert pills == ["Payment Gateways", "Java (Programming Language)", "User Authentication"]
+        assert missed == [] and asked == []                  # all known: Claude wasn't asked again
         browser.close()

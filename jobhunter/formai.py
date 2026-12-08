@@ -184,16 +184,17 @@ def _names(xs, skill: str, most: int) -> list[str]:
     return list(dict.fromkeys(out))[:most]
 
 
-def skill_names(skills: list[str], s: dict) -> dict[str, dict]:
+def skill_names(skills: list[str], s: dict, ask: bool = True) -> dict[str, dict]:
     """Other names for these skills: {skill: {"same": [...], "wider": [...]}}. Claude is asked only about
-    skills it wasn't asked about before; its answers are kept in data/ (only your user can read it)."""
+    skills it wasn't asked about before (and only when ask is True); its answers are kept in data/
+    (only your user can read it)."""
     try:
         known = json.loads(SKILL_NAMES_FILE.read_text())
         known = known if isinstance(known, dict) else {}
     except (OSError, ValueError):
         known = {}
     ask_now = [k for k in dict.fromkeys(skills) if _skill_norm(k) and _skill_norm(k) not in known][:40]
-    if ask_now:
+    if ask_now and ask:
         got = ai.ask_json(SKILL_SYSTEM, "<skills>\n" + "\n".join(ask_now) + "\n</skills>", SKILL_SCHEMA,
                           model=s.get("form_ai_model") or "sonnet", timeout=180)
         by_name = {_skill_norm(a.get("skill")): a for a in got.get("skills") or [] if isinstance(a, dict)}

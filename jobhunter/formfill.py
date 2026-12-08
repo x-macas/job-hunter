@@ -1277,6 +1277,7 @@ _pick_round = [0]
 LAST_PICK = [""]   # the text of the choice clicked last (what really went into a drop-down)
 LAST_NONE = [False]   # the open list said "No Items." the last time we looked
 LAST_FAIL = [""]      # why the last pick failed: "not found" in the list, or "not kept" by the site
+LAST_ALREADY = [False]   # the last pick was already chosen before (nothing was clicked)
 SKILL_HELP = [None]   # run() puts Claude's other-names finder here (formai.skill_names), when Settings allow
 SKILL_WIDER = [True]  # also a wider skill that is true for you, when no other name is in their list (Settings)
 LAST_SEEN = [0]       # how many choices showed up when the last pick found no match
@@ -1452,12 +1453,14 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
 
 
 def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, wait_empty_ms: int = 0,
-            stale=frozenset()) -> bool:
+            stale=frozenset(), settle_ms: int = 0) -> bool:
     """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
     choices to show up (search results can be slow), or up to wait_empty_ms while nothing new has shown
-    up at all (stale: the choices the last search left on the page). With verify (what the box shows as
-    chosen), a click only counts when the site really took it. Returns True if a choice went in."""
-    waited = 0
+    up at all (stale: the choices the last search left on the page). With settle_ms, it stops sooner when
+    new results have shown up and stayed the same that long without a match. With verify (what the box
+    shows as chosen), a click only counts when the site really took it. Returns True if a choice went in."""
+    waited, last, since = 0, None, 0
+    LAST_ALREADY[0] = False
     while True:
         cands = _choices(frame)
         texts = [c["text"] for c in cands]
@@ -1466,7 +1469,7 @@ def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, 
         if pick is not None:
             cand = cands[texts.index(pick)]
             if cand.get("selected"):                 # already chosen: clicking it again would undo it
-                LAST_PICK[0] = pick
+                LAST_PICK[0], LAST_ALREADY[0] = pick, True
                 return True
             try:
                 took = _click_choice(frame, cand, pick, verify)
@@ -1484,7 +1487,11 @@ def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, 
                 LAST_FAIL[0], LAST_SEEN[0] = LAST_FAIL[0] or "not kept", len(texts)
                 return False
         nothing_new = not (set(texts) - set(stale)) and not LAST_NONE[0]
-        if waited >= (max(wait_ms, wait_empty_ms) if nothing_new else wait_ms) or (LAST_NONE[0] and waited >= 2000):
+        if texts != last:
+            last, since = texts, waited
+        settled = bool(settle_ms and texts and not nothing_new and waited - since >= settle_ms)
+        if settled or waited >= (max(wait_ms, wait_empty_ms) if nothing_new else wait_ms) or \
+                (LAST_NONE[0] and waited >= 2000):
             NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
             LAST_FAIL[0], LAST_SEEN[0] = "not found", len(texts)
             return False
@@ -1706,9 +1713,40 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | Non
         if enter_ok:
             frame.evaluate(NO_SUBMIT_JS)
             field.press("Enter")
+        # results that came and stay the same for a second without a match: it isn't there
         return _choose(frame, [wanted], wait_ms=wait_ms if enter_ok else 0, verify=verify,
-                       wait_empty_ms=wait_empty_ms if enter_ok else 0, stale=stale, picker=picker)
+                       wait_empty_ms=wait_empty_ms if enter_ok else 0, stale=stale, picker=picker, settle_ms=1000)
 
+    # Not in their list, and this site doesn't take your own: the other names their list may use
+    # ('JSON Web Token' for 'JWT Authentication'), then (Settings) a wider skill that is true for you
+    # ('Payment Gateways' for 'Razorpay'). Claude only gives names; only an option with exactly one of
+    # those names is picked, never a look-alike. A name already in the box (from another of your skills)
+    # covers this skill too.
+    def other_names(got: dict) -> bool:
+        nonlocal field
+        names = list(got.get("same") or []) + (list(got.get("wider") or []) if SKILL_WIDER[0] else [])
+        for name in names:
+            now = verify() or {}
+            here = next((p for p in (now.get("pills") or []) + (now.get("everywhere") or []) if _is_named(name, p)),
+                        None)
+            if here:
+                LAST_PICK[0] = here
+                return True
+            try:
+                if search(name, name, lambda texts, nm=name: next((o for o in texts if _is_named(nm, o)), None),
+                          2500, 2500):
+                    return True
+            except Exception:
+                field = _typing_target(frame, box, box_id)
+        return False
+
+    def names_for(want: list[str], ask: bool) -> dict:
+        try:
+            return SKILL_HELP[0](want, ask) or {} if SKILL_HELP[0] is not None else {}
+        except Exception:
+            return {}
+
+    tried = set()          # skills whose other names were already tried
     for skill in skills[:80]:
         ok, why = False, ""
         for attempt in (1, 2):                     # a second go only if the box was drawn again mid-way
@@ -1730,6 +1768,14 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | Non
                 break
             except Exception:
                 field = _typing_target(frame, box, box_id)
+        if not ok and why not in ("not kept", "changed"):
+            known = names_for([skill], False).get(skill)     # names Claude gave before: try them now
+            if known:
+                tried.add(skill)
+                if other_names(known):
+                    ok = True
+                    if picked is not None:
+                        picked.append(f"{skill} (as {LAST_PICK[0]})")
         if ok:
             added.append(skill)
         elif why in ("not kept", "changed") and refused is not None:
@@ -1737,33 +1783,15 @@ def _add_skills(frame, box, skills: list[str], enter_ok: bool, box_id: str | Non
         else:
             not_found.append(skill)
 
-    # Not in their list, and this site doesn't take your own: look for the other names their list may use
-    # ('JSON Web Token' for 'JWT Authentication'), then (Settings) a wider skill that is true for you
-    # ('Payment Gateways' for 'Razorpay'). Claude only gives names; only an option with exactly one of
-    # those names is picked, never a look-alike.
-    if not_found and SKILL_HELP[0] is not None:
-        try:
-            more = SKILL_HELP[0](list(not_found)) or {}
-        except Exception:
-            more = {}
-        for skill in list(not_found):
-            got = more.get(skill) or {}
-            names = list(got.get("same") or []) + (list(got.get("wider") or []) if SKILL_WIDER[0] else [])
-            for name in names:
-                now = verify() or {}
-                if any(_is_named(name, p) for p in now.get("pills") or []):
-                    continue                           # already in the box (another of your skills)
-                try:
-                    ok = search(name, name, lambda texts, nm=name: next((o for o in texts if _is_named(nm, o)), None),
-                                2500, 2500)
-                except Exception:
-                    field, ok = _typing_target(frame, box, box_id), False
-                if ok:
-                    not_found.remove(skill)
-                    added.append(skill)
-                    if picked is not None:
-                        picked.append(f"{skill} (as {LAST_PICK[0]})")
-                    break
+    rest = [s for s in not_found if s not in tried]
+    if rest:                                          # ask Claude once for all the new ones
+        more = names_for(rest, True)
+        for skill in rest:
+            if more.get(skill) and other_names(more[skill]):
+                not_found.remove(skill)
+                added.append(skill)
+                if picked is not None:
+                    picked.append(f"{skill} (as {LAST_PICK[0]})")
     try:
         field.fill("", timeout=2000)
     except Exception:
@@ -2248,7 +2276,7 @@ def run(job_id: int) -> str:
         conn.close()
         return blocked_note(known)
     # Skills a site's list doesn't have: Claude gives other names for them (see _add_skills)
-    SKILL_HELP[0] = (lambda skills: formai.skill_names(skills, s)) if s["form_ai"] else None
+    SKILL_HELP[0] = (lambda skills, ask=True: formai.skill_names(skills, s, ask)) if s["form_ai"] else None
     SKILL_WIDER[0] = bool(s["form_skill_wider"])
     prof = profile_store.get_all(conn)
     note = cover.get(conn, job_id) or cover.usual(conn, job)
@@ -2527,7 +2555,9 @@ def run(job_id: int) -> str:
                    + (f" Tick these yourself: {'; '.join(ticks_left[:5])}." if ticks_left else "")
                    + cover_problem
                    + (" If the page has an Apply button, press it in that window: the boxes get filled "
-                      "as soon as they show up." if totals["filled"] < 3 else ""))
+                      "as soon as they show up." if totals["filled"] < 3 and sum(
+                          1 for b in seen_boxes if b.get("kind") not in ("no-match", "addbutton", "claude")) < 3
+                      else ""))
             cover.put(conn, job_id, "\n".join(dict.fromkeys(still + extra)), "unanswered")
             cover.put(conn, job_id, msg, "fill_log")
             write_private_file(values_file, json.dumps(typed[-400:], ensure_ascii=False).encode())
