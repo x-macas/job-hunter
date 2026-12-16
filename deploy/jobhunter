@@ -1,0 +1,138 @@
+#!/bin/sh
+# Turn all of job-hunter on or off with one command.
+#
+#   jobhunter on       start the website, the Telegram bot and the 15-minute check,
+#                      and start them again by themselves after a restart
+#   jobhunter off      stop all three (and a check that is running right now),
+#                      and keep them off after a restart
+#   jobhunter status   show what is on and what is off
+#   jobhunter setup    one time: add the `jobhunter` command and two app buttons,
+#                      "Job Hunter On" and "Job Hunter Off", to this laptop
+#
+# "start" and "stop" work too. The buttons run this same file with --notify,
+# so the answer shows up as a desktop notification instead of in a terminal.
+# The services themselves are installed by deploy/install.sh.
+
+WEB=job-hunter-web.service
+BOT=job-hunter-bot.service
+TIMER=job-hunter-tick.timer
+CHECK=job-hunter-tick.service
+
+NOTIFY=no
+ACTION=
+for arg in "$@"; do
+  case "$arg" in
+    --notify) NOTIFY=yes ;;
+    *) [ -z "$ACTION" ] && ACTION=$arg ;;
+  esac
+done
+
+say() {
+  echo "$1"
+  if [ "$NOTIFY" = yes ] && command -v notify-send >/dev/null 2>&1; then
+    notify-send "Job Hunter" "$1"
+  fi
+}
+
+installed() {
+  for u in $WEB $BOT $TIMER $CHECK; do
+    [ -f "$HOME/.config/systemd/user/$u" ] || return 1
+  done
+}
+
+on_or_off() {
+  if systemctl --user is-active --quiet "$1"; then echo on; else echo off; fi
+}
+
+summary() {
+  web=$(on_or_off $WEB)
+  bot=$(on_or_off $BOT)
+  timer=$(on_or_off $TIMER)
+  if [ "$web$bot$timer" = ononon ]; then
+    echo "Job Hunter is ON."
+  elif [ "$web$bot$timer" = offoffoff ]; then
+    echo "Job Hunter is OFF."
+  else
+    echo "Job Hunter is partly on: website $web, Telegram bot $bot, 15-minute check $timer."
+  fi
+}
+
+case "$ACTION" in
+  on|start)
+    if ! installed; then
+      say "The background services aren't installed yet. Run: sh deploy/install.sh"
+      exit 1
+    fi
+    if ! err=$(systemctl --user enable --now $WEB $BOT $TIMER 2>&1); then
+      say "Couldn't turn it on: $err"
+      exit 1
+    fi
+    say "$(summary) Website: http://127.0.0.1:8000"
+    ;;
+
+  off|stop)
+    # The timer goes first, so it can't start a new check while we stop the rest.
+    # Then a check that is already running is stopped too, or it could still
+    # send a Telegram alert after this says "off".
+    if ! err=$(systemctl --user disable --now $TIMER $BOT $WEB 2>&1); then
+      say "Couldn't turn it off: $err"
+      exit 1
+    fi
+    systemctl --user stop $CHECK 2>/dev/null
+    say "$(summary)"
+    ;;
+
+  status)
+    echo "$(summary)"
+    echo "  Website (http://127.0.0.1:8000): $(on_or_off $WEB)"
+    echo "  Telegram bot: $(on_or_off $BOT)"
+    echo "  15-minute check: $(on_or_off $TIMER)"
+    if systemctl --user is-active --quiet $CHECK; then
+      echo "  A check is running right now."
+    fi
+    if systemctl --user is-enabled --quiet $TIMER; then
+      echo "  It starts by itself after a restart."
+    else
+      echo "  It stays off after a restart."
+    fi
+    ;;
+
+  setup)
+    self=$(readlink -f "$0")
+    bin="$HOME/.local/bin"
+    apps="$HOME/.local/share/applications"
+    mkdir -p "$bin" "$apps"
+    # Never replace someone else's file that happens to have the same name.
+    if [ -e "$bin/jobhunter" ] && [ "$(readlink -f "$bin/jobhunter")" != "$self" ]; then
+      echo "$bin/jobhunter already exists and isn't this file. Left it alone."
+      exit 1
+    fi
+    ln -sfn "$self" "$bin/jobhunter"
+    for which in on off; do
+      if [ $which = on ]; then
+        name="Job Hunter On"; icon=media-playback-start
+        comment="Start the job-hunter website, Telegram bot and 15-minute check"
+      else
+        name="Job Hunter Off"; icon=media-playback-stop
+        comment="Stop the job-hunter website, Telegram bot and 15-minute check"
+      fi
+      cat > "$apps/job-hunter-$which.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=$comment
+Exec="$self" $which --notify
+Icon=$icon
+Terminal=false
+Categories=Utility;
+EOF
+    done
+    echo "Done. Type 'jobhunter on', 'jobhunter off' or 'jobhunter status' in a terminal,"
+    echo "or search for 'Job Hunter' in the app list and click 'Job Hunter On' or 'Job Hunter Off'."
+    ;;
+
+  *)
+    echo "Use: jobhunter on | off | status | setup"
+    exit 2
+    ;;
+esac

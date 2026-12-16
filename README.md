@@ -193,3 +193,20 @@ git config core.hooksPath .githooks
 .venv/bin/python -m pytest -q              # run the tests
 sh deploy/install.sh                       # run everything in the background (systemd)
 ```
+
+### Turn it on or off
+
+```bash
+sh deploy/jobhunter setup    # one time: adds the `jobhunter` command and two app buttons
+jobhunter off                # stops the website, the Telegram bot and the 15-minute check
+jobhunter on                 # starts all three again
+jobhunter status             # shows what is on and what is off
+```
+
+`off` also stops a check that is running at that moment, so no Telegram alert comes after it,
+and everything stays off after a restart until you turn it on again. Stopping only the website or
+only the bot is not enough: the 15-minute check sends the Telegram alerts by itself.
+
+The buttons are in the app list as **Job Hunter On** and **Job Hunter Off**. They do the same thing
+and show the answer as a notification. To remove the command and the buttons:
+`rm ~/.local/bin/jobhunter ~/.local/share/applications/job-hunter-on.desktop ~/.local/share/applications/job-hunter-off.desktop`
