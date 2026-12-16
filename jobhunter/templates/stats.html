@@ -77,6 +77,12 @@
     <h2>Why you skipped jobs</h2>
     <p class="small muted">Last 30 days. Claude uses these to score better.</p>
     {% if d.skips.rows %}{{ hchart(d.skips, "Skip reasons") }}{% else %}<p class="muted">No skips yet.</p>{% endif %}
+    {% if d.skip_notes %}
+    <h3>What you wrote for "Other"</h3>
+    <ul class="newjobs">
+      {% for n in d.skip_notes %}<li>{{ n.note }} <span class="small muted">· {{ n.title }} at {{ n.company }}</span></li>{% endfor %}
+    </ul>
+    {% endif %}
   </section>
 </div>
 

@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS skips (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id  INTEGER NOT NULL REFERENCES jobs (id),
     reason  TEXT NOT NULL,
-    ts      REAL NOT NULL
+    ts      REAL NOT NULL,
+    note    TEXT NOT NULL DEFAULT ''                  -- your own words when the reason is "Other"
 );
 
 -- The daily list: which jobs were picked for which day, in what order.

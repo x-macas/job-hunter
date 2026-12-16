@@ -46,6 +46,7 @@ def init_db(path, seed_dir=None) -> None:
             "SELECT name FROM sqlite_master WHERE name = 'settings'"
         ).fetchone()
         conn.executescript(SCHEMA.read_text())
+        _add_new_columns(conn)
         if first_run and seed_dir is not None:
             _load_seed(conn, Path(seed_dir) / "initial_settings.json", "settings")
             _load_seed(conn, Path(seed_dir) / "initial_profile.json", "profile")
@@ -55,6 +56,26 @@ def init_db(path, seed_dir=None) -> None:
     # Only your Linux user may read the database. SQLite gives its helper
     # files (-wal, -shm) the same permission as the main file.
     os.chmod(path, 0o600)
+
+
+# Columns added after the first version. "CREATE TABLE IF NOT EXISTS" leaves an
+# older table as it was, so an existing database gets them here. Your saved rows stay.
+NEW_COLUMNS = [
+    ("skips", "note", "TEXT NOT NULL DEFAULT ''"),
+]
+
+
+def _add_new_columns(conn) -> None:
+    for table, column, kind in NEW_COLUMNS:
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column in have:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        except sqlite3.OperationalError as e:
+            # The website and the 15-minute check can start at the same moment.
+            if "duplicate column" not in str(e):
+                raise
 
 
 def _load_seed(conn, file: Path, table: str) -> None:

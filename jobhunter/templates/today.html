@@ -74,11 +74,14 @@
     <form method="post" action="{{ url_for('pages.skip_job', job_id=j.id) }}" class="skip">
       <input type="hidden" name="csrf" value="{{ csrf_token() }}">
       <label for="r-{{ j.id }}" class="sr-only">Why skip?</label>
-      <select id="r-{{ j.id }}" name="reason" required>
+      <select id="r-{{ j.id }}" name="reason" required data-other="n-{{ j.id }}">
         <option value="">Skip because…</option>
         {% for r in reasons %}<option>{{ r }}</option>{% endfor %}
       </select>
       <button class="btn">Skip</button>
+      {# Shown by app.js when you pick "Other". #}
+      <label for="n-{{ j.id }}" class="sr-only">Your reason</label>
+      <input id="n-{{ j.id }}" name="note" maxlength="{{ note_max }}" placeholder="Write the reason" hidden>
     </form>
   </div>
 </article>

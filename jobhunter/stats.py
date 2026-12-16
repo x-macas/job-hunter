@@ -97,6 +97,14 @@ def skips(conn, days: int = 30) -> list[tuple[str, int]]:
         "SELECT reason, COUNT(*) FROM skips WHERE ts >= ? GROUP BY reason ORDER BY 2 DESC", (since,))]
 
 
+def skip_notes(conn, days: int = 30, limit: int = 10) -> list:
+    """What you wrote when the reason was "Other", newest first."""
+    since = time.time() - days * DAY
+    return conn.execute(
+        "SELECT s.note, j.title, j.company FROM skips s JOIN jobs j ON j.id = s.job_id "
+        "WHERE s.ts >= ? AND s.note != '' ORDER BY s.ts DESC LIMIT ?", (since, limit)).fetchall()
+
+
 # ---------- charts (SVG geometry; colours come from style.css) ----------
 
 def _nice_max(v: int) -> int:
@@ -172,5 +180,5 @@ def page(conn, s: dict) -> dict:
         "mails_total": sum(v for _, v in mails),
         "funnel": hbars(funnel(conn)), "kinds": by_kind(conn),
         "gaps": hbars(skill_gaps(conn), label_w=200), "sources": hbars(sources(conn), label_w=200),
-        "skips": hbars(skips(conn)),
+        "skips": hbars(skips(conn)), "skip_notes": skip_notes(conn),
     }

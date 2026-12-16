@@ -68,10 +68,11 @@ def resume_text() -> str:
 def candidate_block(conn, settings: dict) -> str:
     prof = profile_store.get_all(conn)
     skips = conn.execute(
-        "SELECT j.title, j.company, s.reason FROM skips s JOIN jobs j ON j.id = s.job_id "
+        "SELECT j.title, j.company, s.reason, s.note FROM skips s JOIN jobs j ON j.id = s.job_id "
         "ORDER BY s.ts DESC LIMIT 25"
     ).fetchall()
-    skip_lines = "\n".join(f"- {r['title']} at {r['company']}: {r['reason']}" for r in skips) or "- none yet"
+    skip_lines = "\n".join(f"- {r['title']} at {r['company']}: {r['note'] or r['reason']}"
+                           for r in skips) or "- none yet"
     return f"""<candidate>
 Resume:
 {resume_text()[:8000] or '(no resume uploaded yet)'}

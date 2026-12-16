@@ -215,6 +215,7 @@ SKIP_REASONS = [
     "Not this company", "Wrong tech stack", "Too senior", "Pay too low",
     "Location", "Not a dev role", "Already applied", "Other",
 ]
+SKIP_NOTE_MAX = 200  # characters you can write when the reason is "Other"
 
 
 def _today_cards(db, s):
@@ -277,7 +278,8 @@ def today_jobs():
     from . import tracker
     return render_template("today.html", now=datetime.now(), cards=cards, dropped=dropped, run=run,
                            setup=_setup_steps(db),
-                           counts=counts, reasons=SKIP_REASONS, applied=tracker.applied_today(db),
+                           counts=counts, reasons=SKIP_REASONS, note_max=SKIP_NOTE_MAX,
+                           applied=tracker.applied_today(db),
                            goal=s["goal_applications"])
 
 
@@ -288,18 +290,24 @@ def skip_job(job_id):
     if reason not in SKIP_REASONS:
         flash("Pick a reason.", "error")
         return redirect(url_for("pages.today"))
+    # "Other" comes with your own words. Any other reason needs none, so a note is dropped.
+    note = " ".join(request.form.get("note", "").split())[:SKIP_NOTE_MAX] if reason == "Other" else ""
+    if reason == "Other" and not note:
+        flash("Write why you're skipping it.", "error")
+        return redirect(url_for("pages.today"))
     job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if job is None:
         flash("That job is gone.", "error")
         return redirect(url_for("pages.today"))
     db.execute("UPDATE jobs SET status = 'skipped' WHERE id = ?", (job_id,))
-    db.execute("INSERT INTO skips (job_id, reason, ts) VALUES (?, ?, ?)", (job_id, reason, time.time()))
+    db.execute("INSERT INTO skips (job_id, reason, ts, note) VALUES (?, ?, ?, ?)",
+               (job_id, reason, time.time(), note))
     if reason == "Not this company":
         hidden = settings_store.get(db, "hidden_companies")
         if job["company"] not in hidden:
             settings_store.put(db, "hidden_companies", hidden + [job["company"]])
     db.commit()
-    activity.log(db, "job", f"Skipped {job['title']} at {job['company']}: {reason}.")
+    activity.log(db, "job", f"Skipped {job['title']} at {job['company']}: {note or reason}.")
     flash(f"Skipped {job['company']}.")
     return redirect(url_for("pages.today"))
 

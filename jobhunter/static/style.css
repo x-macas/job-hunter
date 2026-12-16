@@ -152,7 +152,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; min-hei
 .actions { display: flex; flex-direction: column; gap: 8px; flex: 1 1 180px; max-width: 240px; }
 .actions .btn, .actions a.btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
-.skip { display: flex; gap: 6px; margin: 0; }
+.skip { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.skip input[name="note"] { flex: 1 1 100%; margin-top: 0; }
 select {
   font: inherit; font-size: 14px; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
   border-radius: 8px; padding: 0 8px; min-height: 40px; flex: 1; min-width: 0;
