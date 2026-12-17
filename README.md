@@ -121,12 +121,17 @@ Emails and the form filler then use that PDF for that job. Needs LaTeX: `sudo dn
 no saved logins). It keeps watching that window, so after I press Next, the next page gets filled too.
 It never presses Next or Submit. The aim is every box filled; I read them and remove what I don't want.
 
+**Pause:** the form window has a **Pause the filler** button at the bottom left, on every page. Pressed, the
+filler stops at once (even in the middle of a page) and touches nothing until I press it again. While paused it
+only notes the boxes that show up. After Resume it fills only what's still empty: what I typed is never changed.
+Pressing Fill again on the Apply page also resumes it.
+
 1. **Rules and my saved answers** fill what they know: Profile details, past jobs, college, languages,
    links, skills, resume and cover letter uploads (never a second copy), and drop-downs and boxes of many
    kinds: Workday, Select2/Avature, plain lists, ARIA widgets, rich-text editors, boxes inside web components.
-   When a form has no cover letter box, the cover letter goes into a general Attachments box, or next to the
-   resume in a Resume/CV box that takes many files (like Workday's). Never in a box for one file, where it
-   would replace the resume. Settings can turn this off.
+   The cover letter goes only into a box that asks for it, or a general Attachments box. Never into the
+   resume box. Once the site has your resume (it shows the file), an upload box whose question it can't
+   read is left for you, not guessed to be the resume box.
    On Workday it presses Add under Work Experience, Education, Languages and Websites.
 2. **Consent ticks** ("I agree", "I acknowledge") are ticked too, and listed on the Apply page (Settings can
    turn this off). Cookie switches and robot-trap boxes are never touched.

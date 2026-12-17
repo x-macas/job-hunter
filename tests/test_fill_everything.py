@@ -352,6 +352,113 @@ def test_the_whole_filler(app, tmp_path, monkeypatch):
     conn.close()
 
 
+PAUSE_FORM = """<!doctype html><html><head><title>Apply</title></head><body><main><h2>Application</h2>
+<form onsubmit="return false;">
+<div><label for="fn">First Name*</label><input id="fn"></div>
+<div><label for="em">Email*</label><input id="em" type="email"></div>
+<div id="more"></div>
+</form></main>
+<script>
+const val = id => (document.getElementById(id) || {}).value;
+const report = stage => fetch('/report', {method: 'POST', body: JSON.stringify({stage, fn: val('fn'),
+  city: val('city'), phone: val('ph'), button: (document.getElementById('jh-pause') || {}).textContent})});
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  while (!(document.getElementById('jh-pause') && val('fn'))) await wait(100);
+  document.getElementById('jh-pause').click();                     // you press Pause
+  await wait(1000);
+  document.getElementById('more').innerHTML = '<div><label for="city">City</label><input id="city"></div>' +
+    '<div><label for="ph">Phone Number</label><input id="ph"></div>';  // the next part of the form shows up
+  await wait(1000);
+  const city = document.getElementById('city');                    // you type your own city
+  city.value = 'Pune';
+  city.dispatchEvent(new Event('input', {bubbles: true}));
+  await wait(1000);
+  report('paused');
+  document.getElementById('jh-pause').click();                     // you press Resume
+  await wait(2500);
+  report('resumed');
+})();
+</script></body></html>"""
+
+
+@browser_needed
+def test_pause_and_fill_it_yourself(app, tmp_path, monkeypatch):
+    """You press Pause: the filler touches nothing, even new boxes. You fill some yourself and press Resume:
+    it fills only what's still empty, and what you typed stays (your city isn't changed to the Profile's)."""
+    from jobhunter import ai, config, profile_store, tailor
+    from jobhunter.db import connect
+    from test_tailor import _job
+    job_id = _job(app)
+    db_path = tmp_path / "test.db"
+    conn = connect(db_path)
+    for k, v in PROFILE.items():
+        profile_store.put(conn, k, v)
+    conn.commit()
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(tailor, "resume_for", lambda job_id: tmp_path / "no-resume.pdf")
+    monkeypatch.setattr(formfill, "HEADLESS", True)
+    monkeypatch.setattr(formfill, "WAIT_FOR_YOU", 30)
+    monkeypatch.setattr(formfill, "LOOK_EVERY_MS", 300)
+    monkeypatch.setattr(formfill, "SETTLE_WAIT", 2)
+    monkeypatch.setattr(formfill, "STOP", [False])
+    monkeypatch.setattr(ai, "ask_json", lambda *a, **k: {"answers": []})
+    reports = {}
+
+    def route(r):
+        if r.request.url.endswith("/report"):
+            got = json.loads(r.request.post_data or "{}")
+            reports[got["stage"]] = got
+            r.fulfill(status=204, body="")
+        elif r.request.resource_type == "document":
+            r.fulfill(status=200, content_type="text/html", body=PAUSE_FORM)
+        else:
+            r.fulfill(status=404, body="")
+    monkeypatch.setattr(formfill, "ROUTE", route)
+    threading.Timer(9, lambda: formfill.STOP.__setitem__(0, True)).start()
+
+    formfill.run(job_id)
+    paused, resumed = reports["paused"], reports["resumed"]
+    assert paused["fn"] == "Ravi Kumar"                       # filled before you pressed Pause
+    assert paused["button"].startswith("Paused")
+    assert paused["phone"] == ""                              # paused: the new box was left alone
+    assert resumed["phone"] == "9876543210"                   # after Resume: filled
+    assert resumed["city"] == "Pune"                          # what you typed stays
+    assert resumed["button"] == "Pause the filler"
+    conn.close()
+
+
+@browser_needed
+def test_pause_in_the_middle_of_a_fill(tmp_path):
+    """Pause pressed while boxes are being filled: the rest wait, and count as neither filled nor missed."""
+    from playwright.sync_api import sync_playwright
+    f = tmp_path / "p.html"
+    f.write_text('<!doctype html><html><body><form><label for="a">First Name</label><input id="a">'
+                 '<label for="b">Last Name</label><input id="b"><label for="c">Email</label><input id="c">'
+                 '</form></body></html>')
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(f.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        actions = formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, False)[0]
+        assert len(actions) == 3
+        asked = []
+        done, missed = formfill.apply_actions(page, fields, actions, stop=lambda: asked.append(1) or len(asked) > 1)
+        assert (done, missed) == (1, [])
+        assert [a.get("skipped", False) for a in actions] == [False, True, True]
+        assert page.eval_on_selector_all("input", "els => els.map(e => e.value)") == ["Ravi Kumar", "", ""]
+        # The button: a click is only written down; the filler takes it once, then shows its own state
+        assert page.evaluate(formfill.PAUSE_JS, {"paused": False, "take": True}) is None
+        page.click("#jh-pause")
+        assert page.evaluate(formfill.WANT_JS) == "pause"
+        assert page.evaluate(formfill.PAUSE_JS, {"paused": False, "take": True}) == "pause"
+        assert page.evaluate(formfill.WANT_JS) is None
+        page.evaluate(formfill.PAUSE_JS, {"paused": True, "take": False})
+        assert page.inner_text("#jh-pause").startswith("Paused")
+        browser.close()
+
+
 HIDDEN = """<!doctype html><html><body><form onsubmit="document.title='SUBMITTED'; return false;">
 <fieldset><legend>Do you need a visa?</legend>
  <input type="radio" name="v" id="v1" value="y" style="display:none"><label for="v1" class="pill">Yes</label>

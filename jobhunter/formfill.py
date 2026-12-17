@@ -24,8 +24,7 @@ How a box is filled, in order:
 2. Your saved Answers, when the question is close enough (Settings).
 3. The cover note, for a "cover letter" box. If the form wants a cover letter
    file, the note is made into a PDF (coverfile.py) and attached. With no box for
-   it, the PDF goes into a general Attachments box, or next to the resume in a
-   Resume/CV box that takes many files (Workday), never in place of the resume.
+   it, the PDF goes into a general Attachments box, never into the resume box.
 4. Claude (formai.py), for whatever is still empty once the page stops changing.
    It gets no tools; our code checks each answer. Its boxes get a yellow outline.
 What's still empty is listed on the Apply page, so you can save an answer for next time.
@@ -147,6 +146,9 @@ OTHER_FILE = re.compile(_SPECIFIC_FILE + r"|other", re.I)
 # cover letter box of its own, the cover letter goes here.
 ATTACH_FILE = re.compile(r"attach|additional\s*(file|document|info)|supporting\s*(file|document)|"
                          r"other\s*(file|document)|more\s*(file|document)", re.I)
+# Workday's upload box for one of the company's own questions (its code name is a long id). It belongs
+# to a question, so it's never guessed to be the resume box, whatever words sit near it.
+QUESTION_UPLOAD = re.compile(r"\b[0-9a-f]{32}-FileUpload\b")
 
 
 def filled_values(job_id: int) -> list[dict]:
@@ -695,12 +697,11 @@ def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = No
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
          cover_file=None, cover_done=False, resume_done=False, ask=None, tick_consent=False,
-         resume_shown=False, why=None, context=None, no_replace=None,
-         cover_with_resume=True) -> tuple[list[dict], list[str], list[str]]:
+         resume_shown=False, why=None, context=None, no_replace=None) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
-    cover_with_resume: when the form has no cover letter box and no general Attachments box, the cover
-    letter goes into the resume box as a second file, if that box takes more than one file (Settings).
+    The cover letter goes only into a box that asks for it, or a general Attachments box. Never into a
+    resume box, even one that takes many files: that box asks for the resume only.
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
     upload box is not guessed to be the resume box.
     ask: if a list is given, the boxes no rule or saved answer could fill are added to it (for Claude),
@@ -726,7 +727,8 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
     # An upload box that doesn't say what it's for gets the resume, when it's the only such box
     # and nothing else on the page is clearly the resume box.
     plain_uploads = [f for f in fields if f.get("kind") == "file" and not RESUME.search(f.get("label") or "")
-                     and not COVER.search(f.get("label") or "") and not OTHER_FILE.search(f.get("label") or "")]
+                     and not COVER.search(f.get("label") or "") and not OTHER_FILE.search(f.get("label") or "")
+                     and not QUESTION_UPLOAD.search(f.get("around") or "")]
     resume_box_known = resume_done or any(f.get("kind") == "file" and RESUME.search(f.get("label") or "")
                                           for f in fields)
     cover_box_known = any(f.get("kind") == "file" and COVER.search(f.get("label") or "") for f in fields)
@@ -737,14 +739,6 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                            and not SPECIFIC_FILE.search(f.get("label") or "")
                            and not (len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known)),
                           None)
-    # No box for it at all: a resume box that is also an attachments box and takes more than one file
-    # (Workday's "Resume/CV") gets the cover letter next to the resume. Never a box for one file only:
-    # there the cover letter would take the resume's place.
-    cover_extra = None
-    if cover_file and cover_with_resume and not cover_done and not cover_box_known and cover_spot is None:
-        cover_extra = next((f for f in fields if f.get("kind") == "file" and f.get("multiple")
-                            and RESUME.search(f.get("label") or "") and ATTACH_FILE.search(f.get("label") or "")
-                            and not SPECIFIC_FILE.search(f.get("label") or "")), None)
 
     def cover_action(f, label):
         return {"id": f["id"], "kind": "file", "value": str(cover_file), "from": "cover letter file",
@@ -760,17 +754,10 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             plain = len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known
             if (RESUME.search(label) or plain) and have_resume:
                 if resume_shown:
-                    # Your resume is already on this page: no second copy. The page lists the files it
-                    # took, so the cover letter can be added on its own and the resume stays.
-                    if f is cover_extra:
-                        actions.append(cover_action(f, label))
-                    continue
-                act = {"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
-                       "from": "resume", "label": label,
-                       "file_name": upload_name(prof.get("full_name", ""), "Resume")}
-                if f is cover_extra:      # both files in one go, so neither one replaces the other
-                    act["also"] = [cover_action(f, label)]
-                actions.append(act)
+                    continue              # your resume is already on this page: no second copy
+                actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
+                                "from": "resume", "label": label,
+                                "file_name": upload_name(prof.get("full_name", ""), "Resume")})
             elif (COVER.search(label) or f is cover_spot) and cover_file:
                 actions.append(cover_action(f, label))
             elif f.get("required"):
@@ -2139,6 +2126,40 @@ PANEL_JS = """(info) => {
 }"""
 
 
+# The Pause / Resume button in the form window's bottom-left corner. A click is only written down on the
+# page (data-jh-want); the filler takes it on its next look (every 2 seconds) and, mid-fill, before each box.
+# take=True: also return that click and clear it. The button shows the filler's own state otherwise.
+PAUSE_JS = """({paused, take}) => {
+  const root = document.documentElement;
+  let want = null;
+  if (take) { want = root.getAttribute('data-jh-want'); root.removeAttribute('data-jh-want'); }
+  let b = document.getElementById('jh-pause');
+  if (!b) {
+    b = document.createElement('button');
+    b.id = 'jh-pause';
+    b.type = 'button';
+    b.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      const was = b.getAttribute('data-paused') === '1';
+      root.setAttribute('data-jh-want', was ? 'resume' : 'pause');
+      b.setAttribute('data-paused', was ? '0' : '1');
+      b.textContent = was ? 'Starting again...' : 'Pausing...';
+    });
+    root.appendChild(b);
+  }
+  if (!root.hasAttribute('data-jh-want')) {
+    b.setAttribute('data-paused', paused ? '1' : '0');
+    b.textContent = paused ? 'Paused: fill this page yourself. Click to resume' : 'Pause the filler';
+  }
+  b.setAttribute('style', 'position:fixed;left:10px;bottom:10px;z-index:2147483647;border-radius:8px;' +
+    'padding:8px 14px;font:bold 13px/1.3 sans-serif;color:#222;cursor:pointer;box-shadow:0 2px 12px rgba(0,0,0,.25);' +
+    (b.getAttribute('data-paused') === '1' ? 'background:#f2b705;border:2px solid #9a7300'
+                                           : 'background:#fffbe6;border:2px solid #f2b705'));
+  return want;
+}"""
+WANT_JS = "() => document.documentElement.getAttribute('data-jh-want')"
+
+
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
     """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
     if a["kind"] == "combobox":
@@ -2159,11 +2180,17 @@ def _tick(box) -> None:
             raise
 
 
-def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, list[str]]:
-    """Returns (boxes filled, questions that couldn't be filled after all)."""
+def apply_actions(frame, fields: list[dict], actions: list[dict], stop=None) -> tuple[int, list[str]]:
+    """Returns (boxes filled, questions that couldn't be filled after all).
+    stop: asked before each box. When it says yes (you pressed Pause), the boxes not done yet get
+    "skipped" and wait: they are neither filled nor missed."""
     by_id = {f["id"]: f for f in fields}
     done, missed = 0, []
-    for a in actions:
+    for i, a in enumerate(actions):
+        if stop is not None and stop():
+            for rest in actions[i:]:
+                rest["skipped"] = True
+            break
         try:
             if a["kind"] in ("combobox", "listbutton", "select2"):
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
@@ -2215,12 +2242,10 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
             else:
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 if a["kind"] == "file":
-                    # One file, or the resume plus the cover letter together ("also") in a box for many files
-                    parts = [a] + list(a.get("also") or [])
-                    files_in = [{"name": p.get("file_name") or Path(p["value"]).name, "mimeType": "application/pdf",
-                                 "buffer": Path(p["value"]).read_bytes()} for p in parts]
-                    box.set_input_files(files_in[0] if len(files_in) == 1 else files_in, timeout=5000)
-                    if not _upload_took(frame, box, files_in[0]["name"]):   # check it really went in
+                    path = Path(a["value"])
+                    box.set_input_files({"name": a.get("file_name") or path.name, "mimeType": "application/pdf",
+                                         "buffer": path.read_bytes()}, timeout=5000)
+                    if not _upload_took(frame, box, a.get("file_name") or path.name):   # check it really went in
                         raise RuntimeError("file not attached")
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
@@ -2296,8 +2321,7 @@ def _open(page, url: str) -> None:
 
 def _typed_entry(a: dict, f: dict) -> dict:
     """One line for the Apply page's 'what went into each box' list. Only what the filler put in."""
-    value = ", ".join([a.get("file_name") or ""] + [x["file_name"] for x in a.get("also") or []]) \
-        if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
+    value = a.get("file_name") if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
         a.get("picked") or (", ".join(a["alts"][:12]) if a["kind"] == "skills" else a.get("value"))
     if a.get("value") == "uncheck":
         value = "unticked"
@@ -2379,7 +2403,9 @@ def run(job_id: int) -> str:
         values_file = PAGES_DIR / f"job-{int(job_id)}.values.json"
         pending, asked_ids, ai_cache, for_claude = {}, set(), {}, []
         ai_filled, ai_problem = [], [""]
-        state = {"pending_since": None, "swept": True}
+        # paused: you pressed Pause. resume_in: the site showed your resume (on any step of this window), so
+        # an upload box whose question can't be read is never guessed to be the resume box after that.
+        state = {"pending_since": None, "swept": True, "paused": False, "resume_in": False}
         # How many Work Experience / Education / Languages / Websites blocks to add on Workday-style forms
         want_blocks = {"job": sum(1 for n in range(1, JOBS + 1) if (prof.get(f"job{n}_title") or "").strip()),
                        "edu": 1 if (prof.get("college") or "").strip() else 0, "lang": 1,
@@ -2419,6 +2445,32 @@ def run(job_id: int) -> str:
                 seen[id(pg)] = touch_ok(pg)
             return seen[id(pg)]
 
+        def pause_asked(frame) -> bool:
+            """You pressed Pause (maybe just now, in the middle of a fill): touch nothing more."""
+            if state["paused"]:
+                return True
+            try:
+                return frame.page.main_frame.evaluate(WANT_JS) == "pause"
+            except Exception:
+                return False
+
+        def pause_button(take: bool = True) -> str | None:
+            """Draw the Pause / Resume button on every page of the window. With take, also pick up a click
+            on it since the last look, switch to paused or back, and return "pause" or "resume"."""
+            want, pages_ok = None, {}
+            for pg in [p for p in ctx.pages if not p.is_closed()]:
+                if not frame_ok(pg.main_frame, pages_ok):
+                    continue                      # a bot check page: never touched
+                try:
+                    want = pg.main_frame.evaluate(PAUSE_JS, {"paused": state["paused"], "take": take}) or want
+                except Exception:
+                    pass                          # the page is changing: next look
+            if want not in ("pause", "resume") or (want == "pause") == state["paused"]:
+                return None
+            state["paused"] = want == "pause"
+            pause_button(take=False)              # show the new state at once
+            return want
+
         def keep(fid, fields, actions, un, missed, page_url):
             """Write down how each box went (for the Apply page and the layout file)."""
             by_id = {f["id"]: f for f in fields}
@@ -2427,8 +2479,6 @@ def run(job_id: int) -> str:
                 result[a["label"]] = "filled" if ok else "missed"
                 if a["kind"] == "file":
                     files[a["file_name"]] = ok
-                    for extra_file in a.get("also") or []:     # the cover letter that went in with the resume
-                        files[extra_file["file_name"]] = ok
                 if ok:
                     done_ids.add((fid, a["id"]))
                     failed_ids.discard((fid, a["id"]))
@@ -2455,17 +2505,23 @@ def run(job_id: int) -> str:
                                  "outcome": acted.get(i, "unanswered" if by_id[i]["label"] in un else "-")}
                               for i in by_id)
 
-        def look(full: bool = False) -> int:
+        def look(full: bool = False, watch: bool = False) -> int:
             """Fill the boxes that are new since the last look. With full=True, also every box that is
-            still empty and that nobody ever filled (a failed try gets one more go). Returns how many got filled."""
+            still empty and that nobody ever filled (a failed try gets one more go). Returns how many got filled.
+            watch=True (while paused): only note the new boxes and what's in them, and fill nothing. So after
+            Resume, a box you filled yourself counts as yours and is never changed; one still empty gets filled."""
             totals["looks"] += 1
             totals["seen_now"] = 0
             got = 0
             for pi, pg in enumerate([p for p in ctx.pages if not p.is_closed()]):
                 if not touch_ok(pg):
                     continue
+                if not watch and pause_asked(pg.main_frame):
+                    break
                 page_url = pg.url.split("?")[0][:200]
                 for fi, frame in enumerate(pg.frames):   # some forms sit inside a frame (Greenhouse on a company site)
+                    if not watch and pause_asked(frame):
+                        break
                     for miss in NO_MATCH:
                         seen_boxes.append({"kind": "no-match", "label": ", ".join(miss["wanted"])[:200],
                                            "choices": miss["choices"], "page": page_url}
@@ -2475,7 +2531,8 @@ def run(job_id: int) -> str:
                         seen_boxes.append({"kind": "picked", "label": ", ".join(p["wanted"])[:200],
                                            "choice": p["choice"][:150], "how": p["how"], "page": page_url})
                     PICK_LOG.clear()
-                    for kind in add_blocks(frame, want_here.get(id(frame), want_blocks), block_clicks, block_seen):
+                    for kind in ([] if watch else
+                                 add_blocks(frame, want_here.get(id(frame), want_blocks), block_clicks, block_seen)):
                         seen_boxes.append({"kind": "addbutton", "label": f"pressed Add ({kind})", "page": page_url})
                     try:
                         # marks unique across looks, pages and frames, so no two boxes ever share one
@@ -2485,6 +2542,8 @@ def run(job_id: int) -> str:
                         continue
                     fid = id(frame)
                     had_value.update((fid, f["id"]) for f in fields if f.get("filled"))
+                    if watch:
+                        continue                  # paused: seen, nothing filled
                     everything = fields
                     if full:
                         # Boxes still empty that nobody ever filled (if you cleared a box, it stays clear),
@@ -2506,21 +2565,22 @@ def run(job_id: int) -> str:
                         want_here[fid] = _blocks_wanted(everything, data["prof"], want_blocks)
                     why_now: dict[str, str] = {}
                     shown = _on_page(frame, resume_name)
+                    if shown or files.get(resume_name):
+                        state["resume_in"] = True   # the site has your resume: for the rest of this window
                     actions, un, lf = plan(fields, data["prof"], data["saved"], note, job["company"], job["title"],
                                            s["answer_match_min"] / 100, resume.exists(), resume, cover_file,
                                            cover_done=bool(files.get(cover_name)) or _on_page(frame, cover_name),
-                                           resume_done=bool(files.get(resume_name)) or shown
-                                           or _lists_attached_file(fields),
+                                           resume_done=state["resume_in"] or _lists_attached_file(fields),
                                            ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown,
-                                           why=why_now, context=everything, no_replace=no_replace,
-                                           cover_with_resume=s["form_cover_with_resume"])
+                                           why=why_now, context=everything, no_replace=no_replace)
                     labels_by_id = {f["id"]: " ".join((f.get("label") or "").split()) for f in fields}
                     for bid, reason in why_now.items():
                         if not s["form_ai"]:
                             reason = reason.replace(", and Claude didn't know it", "")
                         why_boxes[(fid, bid)] = (frame, labels_by_id.get(bid, ""), reason)
-                    n, missed = apply_actions(frame, fields, actions)
+                    n, missed = apply_actions(frame, fields, actions, stop=lambda: pause_asked(frame))
                     got += n
+                    actions = [a for a in actions if not a.get("skipped")]   # Pause came: these wait for Resume
                     keep(fid, fields, actions, un, missed, page_url)
                     for a in actions:
                         if a["kind"] == "skills" and a.get("picked"):
@@ -2576,8 +2636,9 @@ def run(job_id: int) -> str:
                 if not acts or not frame_ok(frame, pages_ok):
                     continue
                 try:
-                    n, missed = apply_actions(frame, fs, acts)
-                    done = [a for a in acts if a["label"] not in missed]
+                    # Paused while Claude was thinking: its answers are kept (ai_cache) and go in after Resume
+                    n, missed = apply_actions(frame, fs, acts, stop=lambda: pause_asked(frame))
+                    done = [a for a in acts if a["label"] not in missed and not a.get("skipped")]
                     frame.evaluate(MARK_JS, [a["id"] for a in done])
                 except Exception:
                     continue
@@ -2673,6 +2734,7 @@ def run(job_id: int) -> str:
 
         msg = ""
         try:
+            pause_button(take=False)       # the Pause button shows from the start
             look()
             msg = note_it()
             show_review()
@@ -2689,7 +2751,16 @@ def run(job_id: int) -> str:
                     break
                 if STOP[0]:
                     break
+                want = pause_button()      # also puts the button on a page that just opened
                 again = _take_again(job_id)
+                if again and state["paused"]:
+                    state["paused"] = False                # Fill again on the Apply page works like Resume
+                    pause_button(take=False)
+                if state["paused"]:
+                    look(watch=True)                       # note the new boxes, fill nothing
+                    deadline = time.time() + WAIT_FOR_YOU  # the window stays open while you fill it yourself
+                    continue
+                again = again or want == "resume"          # Resume: fill what's still empty, nothing else
                 if again:      # you pressed Fill again: use your latest Profile and answers, try everything once more
                     data["prof"], data["saved"] = profile_store.get_all(conn), answer_bank.all_answers(conn)
                     retried.clear()

@@ -206,10 +206,6 @@ SETTINGS = [
             "yellow outline. Passwords, consent ticks and ID numbers are never sent to Claude."),
     Setting("form_tick_consent", "Tick consent boxes too (\"I agree\", \"I acknowledge\")", "Applying", "bool", True,
             "You still read them before you submit. Off: they're left for you to tick."),
-    Setting("form_cover_with_resume", "No cover letter box on the form: add the cover letter next to the resume",
-            "Applying", "bool", True,
-            "Only in a resume box that takes more than one file, like Workday's Resume/CV box, so your resume "
-            "always stays. Off: the cover letter goes in only where the form has a box for it."),
     Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
             "sonnet answers better; haiku is faster and uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
