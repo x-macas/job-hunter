@@ -22,8 +22,11 @@ def no_real_accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(formfill, "BLOCKED_FILE", tmp_path / "formfill-blocked.json")
     monkeypatch.setattr(formfill, "SKILL_HELP", [None])
     monkeypatch.setattr(formfill, "SKILL_WIDER", [True])
+    monkeypatch.setattr(formfill, "LIST_HELP", [None])
+    monkeypatch.setattr(formfill, "PICK_CONTEXT", [None])
     from jobhunter import formai
     monkeypatch.setattr(formai, "SKILL_NAMES_FILE", tmp_path / "skill_names.json")
+    monkeypatch.setattr(formai, "_picked", {})
     from jobhunter.sources import portals
     monkeypatch.setattr(portals, "JOB_PAGES_FILE", tmp_path / "job_pages.json")
     monkeypatch.setattr(portals, "READS_FILE", tmp_path / "sitemap_reads.json")

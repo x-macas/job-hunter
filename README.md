@@ -132,7 +132,9 @@ Pressing Fill again on the Apply page also resumes it.
    The cover letter goes only into a box that asks for it, or a general Attachments box. Never into the
    resume box. Once the site has your resume (it shows the file), an upload box whose question it can't
    read is left for you, not guessed to be the resume box.
-   On Workday it presses Add under Work Experience, Education, Languages and Websites.
+   It presses Add under Work Experience, Education, Languages and Websites (Workday, Kula), so each of my
+   jobs gets its own block. Each block gets that job's own details: its title, company, dates and summary.
+   Month pickers that can't be typed into (Kula) are clicked: the year, then the month.
 2. **Consent ticks** ("I agree", "I acknowledge") are ticked too, and listed on the Apply page (Settings can
    turn this off). Cookie switches and robot-trap boxes are never touched.
 3. **Claude** gets the boxes still empty once the page stops changing (Settings can turn this off or change
@@ -140,6 +142,13 @@ Pressing Fill again on the Apply page also resumes it.
    one of the real choices (the filler opens the list to read them), number boxes take only numbers.
    Passwords, captchas, ID numbers, date of birth and bank details are never sent to it, and it never makes
    up an address or a number. Boxes Claude filled get a yellow outline; the Apply page lists them.
+   Inside a block, Claude is told which of my jobs (or my college) it is, so a Summary box gets a few lines
+   about that job or that degree, not about me in general.
+   **Drop-down lists:** a choice with my answer's exact words is clicked straight away. When the list doesn't
+   have them, or several choices could fit (two cities called Raipur), Claude sees the list's real choices
+   and picks the one that fits ("Bachelor's degree or equivalent" for B.Tech), or none. Only a choice that is
+   really in the list is ever clicked, and its box gets the yellow outline too. "Remote" is never turned into
+   a town ("Remote, Oregon"). Settings can turn Claude's list picks off.
 4. When a page settles, a failed box gets one more try. Pressing **Fill for me** again for the same job
    fills what's still empty in the open window, with my latest Profile and answers, instead of closing it.
    If the window has to restart (another job, or a newer filler), my sign-in to the job site is kept:

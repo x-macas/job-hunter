@@ -209,6 +209,12 @@ SETTINGS = [
     Setting("form_ai_model", "Claude model for filling forms", "Applying", "text", "sonnet",
             "sonnet answers better; haiku is faster and uses less of your Claude plan.",
             choices=("haiku", "sonnet", "opus")),
+    Setting("form_ai_lists", "Let Claude pick from a drop-down list when your answer isn't in it word for word",
+            "Applying", "bool", True,
+            "Claude sees the list's real choices and picks the one that fits, like \"Bachelor's degree or "
+            "equivalent\" for B.Tech, or the right Raipur when a list has two. It only picks a choice that's "
+            "really in the list, and leaves the box empty when none fits. Its picks get a yellow outline. "
+            "Needs Claude for forms to be on. Off: only exact matches are picked."),
     Setting("form_skill_wider", "When a skill isn't in a site's skill list, add a wider skill that's true for you",
             "Applying", "bool", True,
             "Like \"Payment Gateways\" for Razorpay, or \"Web Hosting\" for Netlify. First the filler looks for "

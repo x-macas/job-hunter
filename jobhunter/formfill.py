@@ -27,6 +27,9 @@ How a box is filled, in order:
    it, the PDF goes into a general Attachments box, never into the resume box.
 4. Claude (formai.py), for whatever is still empty once the page stops changing.
    It gets no tools; our code checks each answer. Its boxes get a yellow outline.
+Drop-down lists: a choice with your answer's exact words is clicked straight away. When the list
+doesn't have them, or several choices could fit (two cities called Raipur), Claude sees the list's
+real choices and picks one, or none (Settings). Only a choice really in the list is ever clicked.
 What's still empty is listed on the Apply page, so you can save an answer for next time.
 """
 
@@ -99,16 +102,20 @@ PROFILE_RULES = [
 ]
 
 # Inside a "Work Experience 2" block: (pattern, part of job 2). First match wins.
+# industry and job_type aren't in the Profile: Claude answers them, knowing which job the block is.
 JOB_RULES = [
     (r"description|responsibilit|what\s+you\s+did|summary|duties", "desc"),
     (r"currently\s+work|current(ly)?\s+(job|role|employ|position)|still\s+work|i\s+work\s+here", "current"),
+    (r"employment\s*type|type\s*of\s*(employment|job|role)|job\s*type", "job_type"),
     (r"title|position|designation|role\b", "title"),
     (r"company|employer|organi[sz]ation", "company"),
+    (r"industry|sector", "industry"),
     (r"location|city|place", "location"),
     (r"^\s*(from|start)|start\s*date|date\s*from", "from"),
     (r"^\s*(to|end)\b|end\s*date|date\s*to", "to"),
 ]
-# Inside an "Education 1" block.
+# Inside an "Education 1" block. edu_location and edu_summary aren't in the Profile: Claude answers them
+# for your college (never your home city, never a summary of you).
 EDU_RULES = [
     (r"school|university|college|institut|place\s*of\s*(education|study)", "college"),
     (r"field\s*of\s*study|major|branch|discipline|speciali[sz]ation", "field_of_study"),
@@ -116,6 +123,8 @@ EDU_RULES = [
     (r"gpa|grade|overall\s*result|percentage|score|marks", "cgpa"),
     (r"^\s*(from|start)|first\s*year|start\s*(date|year)", "edu_start_year"),
     (r"^\s*(to|end)\b|last\s*year|end\s*(date|year)|graduat|expected", "grad_year"),
+    (r"location|city|country|place", "edu_location"),
+    (r"summary|description|activit|achievement|coursework|details|about", "edu_summary"),
 ]
 SECTION = re.compile(r"(work\s*experience|employment(\s*history)?|experience|education|languages?|websites?)\D{0,3}(\d+)",
                      re.I)
@@ -408,37 +417,64 @@ def _short_name(name: str) -> str:
     return f"{''.join(w[0] for w in words)} {rest.strip()}".strip() if len(words) >= 2 and rest.strip() else ""
 
 
-def _pick_option(answer: str, options: list[str]) -> str | None:
-    """The option that matches an answer: 'Yes, anywhere' picks 'Yes'."""
+def _pick_option_how(answer: str, options: list[str]) -> tuple[str | None, bool]:
+    """The option that matches an answer, and whether that match is sure. Sure: the same words, or the
+    only option that holds the answer. Not sure: several options would fit ('Raipur' is in 'Raipur,
+    Chhattisgarh' and 'Raipur, West Bengal'), or the words are only alike. Then Claude, which sees the
+    whole list, picks (when Settings allow); without Claude the old pick stands."""
     a = answer.strip().lower()
     if not a or not options:
-        return None
+        return None, False
     for o in options:
         if o.strip().lower() == a:
-            return o
-    first = re.match(r"(yes|no)\b", a)
+            return o, True
+    na = _norm(answer)
+    same = [o for o in options if na and _norm(o) == na]          # the same words: "B.Tech" is "B Tech"
+    if same:
+        return same[0], True
+    first = re.match(r"(yes|no)\b", a)          # "Yes, anywhere" picks "Yes"
     if first:
-        for o in options:
-            if re.match(rf"{first.group(1)}\b", o.strip().lower()):
-                return o
+        hits = [o for o in options if re.match(rf"{first.group(1)}\b", o.strip().lower())]
+        if hits:
+            return hits[0], len(hits) == 1
     # "Bachelor's" picks "Bachelor's Degree"; "B.Tech" picks "B.E./B.Tech" (the shortest such option).
     # A wide word alone picks nothing this way: "Engineering" is not "Aerospace Engineering".
-    na = _norm(answer)
     hits = [o for o in options if na and na not in formai.WIDE_WORDS and f" {na} " in f" {_norm(o)} "]
     if hits:
-        return min(hits, key=len)
+        return min(hits, key=len), len(hits) == 1
     if len(na.split()) <= 4:   # a short answer that holds a whole option: "India (+91)" picks "India"
         hits = [o for o in options if len(_norm(o)) >= 4 and f" {_norm(o)} " in f" {na} "]
         if hits:
-            return max(hits, key=len)
+            return max(hits, key=len), len(hits) == 1 and _norm(hits[0]) not in formai.WIDE_WORDS
     if len(na.split()) < 3:
-        return None          # a short answer that matched nothing exactly: don't guess ("C++" is not "C NMR")
+        return None, False   # a short answer that matched nothing exactly: don't guess ("C++" is not "C NMR")
     best, score = None, 0.0
     for o in options:
         sc = answer_bank.similarity(answer, o)
         if sc > score:
             best, score = o, sc
-    return best if score >= 0.6 else None
+    return (best, False) if score >= 0.6 else (None, False)
+
+
+def _pick_option(answer: str, options: list[str]) -> str | None:
+    """The option that matches an answer: 'Yes, anywhere' picks 'Yes'."""
+    return _pick_option_how(answer, options)[0]
+
+
+def _rule_pick(alts: list[str], texts: list[str], picker=None) -> tuple[str | None, bool]:
+    """The choice the rules pick from a list, and whether they're sure (see _pick_option_how). Your answers
+    are tried in order: the first sure pick wins, else the first pick at all. A picker (your college,
+    your field of study) has its own careful rules: what it picks is sure."""
+    if picker:
+        got = picker(texts)
+        return got, got is not None
+    loose = None
+    for a in alts:
+        got, sure = _pick_option_how(a, texts)
+        if got is not None and sure:
+            return got, True
+        loose = loose or got
+    return loose, False
 
 
 SKIP = object()   # a box left alone on purpose (not a question we failed to answer)
@@ -691,7 +727,21 @@ def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = No
         return SKIP
     if key in ("from", "to"):
         return (_date_part(job[key], label) if job[key] else None, key)
-    return (job[key] or None, key)
+    return (job.get(key) or None, key)
+
+
+def _block_is(sec, prof: dict, pv: dict, bmap: dict | None) -> str:
+    """Which of your jobs (or your college) a block is for, in words, for Claude."""
+    if sec.group(1).lower().startswith(("language", "website")):
+        return ""
+    kind, n = _block_key(sec)
+    mine = (bmap or {}).get((kind, n), 1 if kind == "edu" else n)
+    if mine is None:
+        return ""
+    if kind == "edu":
+        return f"their college: {pv['college']}" if pv.get("college") and n == 1 else ""
+    title, company = (prof.get(f"job{mine}_title") or "").strip(), (prof.get(f"job{mine}_company") or "").strip()
+    return f"their job {mine} in the Profile: {title} at {company}" if title else ""
 
 
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
@@ -841,6 +891,9 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if value is None and kind in ("select", "radio", "listbutton", "combobox", "select2") and HEARD.search(label):
             value, source = _heard_alts(None, company)[0], "usual answer"
         where = sec.group(0) if sec else (f.get("section") or "")
+        # In a block, Claude is told whose block it is (your job 2, your college), so a Summary box gets
+        # that job's summary, not a summary of you.
+        mine = _block_is(sec, prof, pv, bmap) if sec else ""
         if value is None:
             if f.get("filled") or prefilled:
                 continue                              # it already has something in it
@@ -853,7 +906,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             else:
                 why[f["id"]] = "no saved answer, and Claude didn't know it"
             if ask is not None:
-                ask.append(f | {"section": where})
+                ask.append(f | {"section": where} | ({"block_is": mine} if mine else {}))
             continue
         replace = False
         if prefilled:
@@ -902,7 +955,7 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
         if kind in ("combobox", "listbutton", "select2"):     # the choices only show up after a click
             actions.append({"id": f["id"], "kind": kind, "value": value, "alts": alts, "from": source, "label": label,
                             "prompt": bool(f.get("prompt")), "key": key, "replace": replace, "picker": picker,
-                            "where": where})
+                            "where": where, "search": bool(f.get("search"))} | ({"block_is": mine} if mine else {}))
             continue
         if kind in ("select", "radio"):
             option = next((o for a in alts if (o := _pick_option(a, f.get("options") or []))), None)
@@ -1052,17 +1105,25 @@ READ_FIELDS_JS = r"""
   };
   // A numbered block the box sits in, like "Work Experience 2", "Education 1" or "Languages 1".
   const SECTION = /(work\s*experience|employment|experience|education|languages?|websites?)\D{0,3}\d+/i;
+  // A block title that isn't a heading: plain text that is only the title ("Education #1" on Kula)
+  const TITLE = /^\s*(work\s*experience|employment(\s*history)?|experience|education|languages?|websites?)\s*#?\s*\d+\s*$/i;
+  let titles = null;
   const sectionOf = el => {
+    if (titles === null)
+      titles = every.filter(e => !e.childElementCount && (e.textContent || '').length < 40 &&
+                                 TITLE.test(e.textContent || '') && SECTION.test(text(e)) && visible(e));
+    const name = h => text(h).match(SECTION)[0].replace(/\s+/g, ' ').toLowerCase();
     let p = up(el);
     for (let i = 0; i < 12 && p; i++, p = up(p)) {
       const by = p.getAttribute('aria-labelledby');
       const named = by ? by.split(/\s+/).map(id => text(byId(p, id))).join(' ') : '';
       if (SECTION.test(named)) return named.match(SECTION)[0];
       // A heading counts only for a container that holds just one numbered block (not the whole page).
-      const hs = [...p.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], legend')].filter(h => SECTION.test(text(h)));
-      if (hs.length > 1) return '';
-      if (hs.length === 1 && (hs[0].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
-        return text(hs[0]).match(SECTION)[0];
+      const hs = [...p.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], legend')].filter(h => SECTION.test(text(h)))
+        .concat(titles.filter(t => p.contains(t)));
+      if (new Set(hs.map(name)).size > 1) return '';
+      const before = hs.find(h => h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (before) return text(before).match(SECTION)[0];
     }
     return '';
   };
@@ -1182,8 +1243,16 @@ READ_FIELDS_JS = r"""
     const auto = el.getAttribute('data-automation-id') || '';
     // Workday "prompt" boxes: you type, press Enter, and pick from a list (Country Phone Code, Skills, School)
     const prompt = auto === 'searchBox' || el.getAttribute('data-uxi-widget-type') === 'selectinput';
-    const combo = role === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
-    const date = role === 'spinbutton' || /dateSection/i.test(auto);
+    // A month picker many React sites use (Kula): typing doesn't stick, a month gets clicked
+    const rdp = el.tagName === 'INPUT' && !!el.closest('.react-datepicker__input-container, .react-datepicker-wrapper');
+    const marked = role === 'combobox' || el.getAttribute('aria-autocomplete') === 'list' || prompt;
+    // A box whose grey hint says "Search institution" (Kula): a list shows up as you type, with no list
+    // markers. Only a guess, so if no list ever shows up, it's filled as a plain box.
+    const search = !marked && !rdp && el.tagName === 'INPUT' && ['text', 'search', ''].includes(
+      (el.getAttribute('type') || '').toLowerCase()) &&
+      /^\s*(search|type\s+to\s+search|start\s+typing)\b/i.test(el.getAttribute('placeholder') || '');
+    const combo = marked || search;
+    const date = role === 'spinbutton' || /dateSection/i.test(auto) || rdp;
     const kind = type === 'listbutton' ? 'listbutton' : type === 'rich' ? 'rich' : el.tagName === 'SELECT' ? 'select' :
                  el.tagName === 'TEXTAREA' ? 'textarea' : (type === 'checkbox' ? 'checkbox' : type === 'file' ? 'file' :
                  combo ? 'combobox' : date ? 'date' : 'text');
@@ -1208,6 +1277,7 @@ READ_FIELDS_JS = r"""
                 ? (el.value || '').slice(0, kind === 'textarea' ? 2000 : 150) : '',
               auto: auto.slice(0, 80), role, itype: (el.getAttribute('type') || '').toLowerCase(),
               multiple: kind === 'file' && !!el.multiple,   // an upload box that takes more than one file
+              search: kind === 'combobox' && search, picker: kind === 'date' && rdp ? 'rdp' : '',
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
   return out;
@@ -1218,7 +1288,9 @@ READ_FIELDS_JS = r"""
 # The choices showing on the page right now: list options, Workday prompt results, and result
 # rows that are checkboxes (Workday's skills list). Each gets a data-jh-opt mark so we can click it.
 PICK_JS = r"""
-(prefix) => {
+(arg) => {
+  const prefix = typeof arg === 'string' ? arg : arg.prefix;
+  const boxId = typeof arg === 'string' ? null : arg.box;
   const text = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\s+/g, ' ').trim();
   const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
                         getComputedStyle(el).visibility !== 'hidden';
@@ -1235,7 +1307,8 @@ PICK_JS = r"""
   // An open list. Workday draws it in a layer at the end of the page; a list another box left open
   // can still be there too, so when an open layer has choices, only its choices count.
   const OPEN = '[data-popper-placement], [visibility="opened"], [data-automation-id="activeListContainer"]';
-  const NONE = /^no (items|results?|matches|options)( found)?\.?$/i;
+  // "No Items.", "No options available", 'No options found for "B.Tech". Try searching something else!'
+  const NONE = /^(no (items|results?|matches|options)( (found|available))?\b|nothing found\b)/i;
   const words = el => (el.getAttribute('data-automation-label') || text(el)).replace(/\s+/g, ' ').trim();
   // Chosen already? A row's own tick box says it best: on some Workday sites the row the keyboard or
   // the mouse is on also says aria-selected, without being chosen.
@@ -1257,8 +1330,9 @@ PICK_JS = r"""
   let none = false;
   const add = (row, t, target) => {
     t = (t || '').trim();
-    if (!t || t.length > 150) return;
-    if (NONE.test(t)) { none = true; return; }        // "No Items.": the search found nothing
+    if (!t) return;
+    if (NONE.test(t) && t.length < 120) { none = true; return; }   // "No Items.": the search found nothing
+    if (t.length > 150) return;
     rows.push(row);
     const id = prefix + out.length;
     target.setAttribute('data-jh-opt', id);
@@ -1288,6 +1362,34 @@ PICK_JS = r"""
     const t = (row.getAttribute('data-automation-label') || text(row)).replace(/\s+/g, ' ').trim();
     add(row, t, wordsOf(row, t));
   });
+  // A list with no list markers at all (Kula: plain rows in a pop-up under the box). Looked for only next
+  // to the box being filled: in its own area (no other question's box inside), a pop-up that showed up.
+  if (!out.length && !none && boxId) {
+    const box = document.querySelector(`[data-jh="${boxId}"]`);
+    const BOXES = 'input:not([type=hidden]), select, textarea, button[aria-haspopup="listbox"], [role=combobox]';
+    const POP = '[role=dialog], [role=listbox], [role=menu], [class*=popover], [class*=dropdown], ' +
+                '[class*=suggest], [class*=autocomplete], [class*=results], [class*=options]';
+    let area = box;
+    for (let i = 0; box && i < 6 && area.parentElement; i++) {
+      const p = area.parentElement;
+      if ([...p.querySelectorAll(BOXES)].some(x => x !== box && !x.contains(box) && !box.contains(x) && visible(x))) break;
+      area = p;
+    }
+    for (const pop of (box ? [...area.querySelectorAll(POP)] : [])) {
+      if (!visible(pop) || pop.contains(box)) continue;
+      // Down to the element that holds the rows. A row with only words inside (a <p> with a <b> on the
+      // part you typed) is one row, not a wrapper to go into.
+      let list = pop;
+      while (list.children.length === 1 && list.firstElementChild.querySelector('p, div, li, a, button, section, ul, [role=option]'))
+        list = list.firstElementChild;
+      for (const row of list.children) {
+        if (!visible(row) || row.querySelector('input, select, textarea')) continue;
+        const t = text(row);
+        add(row, t, wordsOf(row, t));
+      }
+      if (out.length || none) break;
+    }
+  }
   const opened = out.filter(o => o.open);
   return {opts: (opened.length ? opened : out).map(o => ({id: o.id, text: o.text, selected: o.selected, box: o.box})), none};
 }"""
@@ -1302,6 +1404,12 @@ LAST_HOW = [""]          # what made the last pick take: a click on its words, i
 PICK_LOG: list[dict] = []
 SKILL_HELP = [None]   # run() puts Claude's other-names finder here (formai.skill_names), when Settings allow
 SKILL_WIDER = [True]  # also a wider skill that is true for you, when no other name is in their list (Settings)
+# Claude picking from a list (formai.pick): run() puts the picker in LIST_HELP when Settings allow, and
+# apply_actions puts the box being filled in PICK_CONTEXT (its question, block, and your answers).
+LIST_HELP = [None]
+PICK_CONTEXT = [None]
+LAST_AI = [False]     # the last pick was Claude's, from the list's own choices
+LAST_TYPED = [False]  # no list showed up at all: the answer was typed in as it is (a plain box after all)
 LAST_SEEN = [0]       # how many choices showed up when the last pick found no match
 # Choices seen for questions that found no match: saved in the layout file so the filler can learn them.
 NO_MATCH: list[dict] = []
@@ -1389,10 +1497,11 @@ TYPE_TARGET_JS = """id => {
 }"""
 
 
-def _choices(frame) -> list[dict]:
+def _choices(frame, box_id: str | None = None) -> list[dict]:
+    """The choices showing now. With box_id, also a list with no list markers that popped up next to that box."""
     _pick_round[0] += 1
     try:
-        got = frame.evaluate(PICK_JS, f"o{_pick_round[0]}x")
+        got = frame.evaluate(PICK_JS, {"prefix": f"o{_pick_round[0]}x", "box": box_id})
     except Exception:
         LAST_NONE[0] = False
         return []
@@ -1481,53 +1590,98 @@ def _click_choice(frame, cand: dict, pick: str, verify=None) -> bool | None:
     return _took_soon(frame, cand["id"], pick, before, verify)
 
 
+def _ai_ready() -> bool:
+    """Can Claude pick from the list now? (Settings allow it, and we know which box and answer it's for.)"""
+    return LIST_HELP[0] is not None and PICK_CONTEXT[0] is not None
+
+
+def _ai_choice(texts: list[str]) -> str | None:
+    """Claude's pick from these choices: always one of them exactly, or None (nothing fits, or no answer)."""
+    try:
+        got = LIST_HELP[0](PICK_CONTEXT[0], texts) if _ai_ready() else None
+    except Exception:
+        return None
+    return got if isinstance(got, str) and got in texts else None
+
+
 def _choose(frame, alts: list[str], wait_ms: int = 0, picker=None, verify=None, wait_empty_ms: int = 0,
-            stale=frozenset(), settle_ms: int = 0) -> bool:
+            stale=frozenset(), settle_ms: int = 0, box_id: str | None = None, ai_ok: bool = False) -> bool:
     """Click the choice that matches one of the answers, in order. Waits up to wait_ms for the
     choices to show up (search results can be slow), or up to wait_empty_ms while nothing new has shown
     up at all (stale: the choices the last search left on the page). With settle_ms, it stops sooner when
     new results have shown up and stayed the same that long without a match. With verify (what the box
-    shows as chosen), a click only counts when the site really took it. Returns True if a choice went in."""
+    shows as chosen), a click only counts when the site really took it. Returns True if a choice went in.
+    When Claude can pick (_ai_ready), a pick the rules aren't sure of is not clicked: with ai_ok, Claude
+    looks at the whole list once it stops changing and picks one of its choices, or none; without ai_ok,
+    it's left for a later look with Claude (the caller's second round)."""
     waited, last, since = 0, None, 0
-    LAST_ALREADY[0] = False
-    while True:
-        cands = _choices(frame)
-        texts = [c["text"] for c in cands]
-        picks = [picker(texts)] if picker else [_pick_option(a, texts) for a in alts]
-        pick = next((p for p in picks if p is not None), None)
-        if pick is not None:
-            cand = cands[texts.index(pick)]
-            if cand.get("selected"):
-                # Already chosen: clicking it again would undo it. But a Workday row with no tick box that
-                # says "selected" while the box has no pill of that name is only pointed at: click it.
-                now = verify() if verify and not cand.get("box") else None
-                if now is None or not now.get("workday") or any(
-                        _norm(p) == _norm(pick) for p in (now.get("pills") or []) + (now.get("everywhere") or [])):
-                    LAST_PICK[0], LAST_ALREADY[0] = pick, True
-                    PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": "was there"})
-                    return True
-            try:
-                took = _click_choice(frame, cand, pick, verify)
-            except Exception:
-                took = None                          # the list changed under the click: look again
-            if took:
-                LAST_PICK[0] = pick
-                PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": LAST_HOW[0]})
+    LAST_ALREADY[0] = LAST_AI[0] = False
+
+    def take(cands: list[dict], texts: list[str], pick: str, how: str = ""):
+        """Click this choice. True: it went in. False: the site didn't keep it. None: the list changed."""
+        cand = cands[texts.index(pick)]
+        if cand.get("selected"):
+            # Already chosen: clicking it again would undo it. But a Workday row with no tick box that
+            # says "selected" while the box has no pill of that name is only pointed at: click it.
+            now = verify() if verify and not cand.get("box") else None
+            if now is None or not now.get("workday") or any(
+                    _norm(p) == _norm(pick) for p in (now.get("pills") or []) + (now.get("everywhere") or [])):
+                LAST_PICK[0], LAST_ALREADY[0] = pick, True
+                PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": "was there" + how})
                 return True
-            if took is False:
-                try:
-                    shape = frame.evaluate(SHAPE_JS, cand["id"])
-                except Exception:
-                    shape = ""
-                NO_MATCH.append({"wanted": alts[:4], "choices": [pick], "not_kept": shape})
-                LAST_FAIL[0], LAST_SEEN[0] = LAST_FAIL[0] or "not kept", len(texts)
-                return False
+        try:
+            took = _click_choice(frame, cand, pick, verify)
+        except Exception:
+            took = None                          # the list changed under the click: look again
+        if took:
+            LAST_PICK[0] = pick
+            PICK_LOG.append({"wanted": alts[:2], "choice": pick, "how": LAST_HOW[0] + how})
+            return True
+        if took is False:
+            try:
+                shape = frame.evaluate(SHAPE_JS, cand["id"])
+            except Exception:
+                shape = ""
+            NO_MATCH.append({"wanted": alts[:4], "choices": [pick], "not_kept": shape})
+            LAST_FAIL[0], LAST_SEEN[0] = LAST_FAIL[0] or "not kept", len(texts)
+            return False
+        return None
+
+    while True:
+        cands = _choices(frame, box_id)
+        texts = [c["text"] for c in cands]
+        pick, sure = _rule_pick(alts, texts, picker)
+        if pick is not None and (sure or not _ai_ready()):
+            took = take(cands, texts, pick)
+            if took is not None:
+                return took
         nothing_new = not (set(texts) - set(stale)) and not LAST_NONE[0]
         if texts != last:
             last, since = texts, waited
         settled = bool(settle_ms and texts and not nothing_new and waited - since >= settle_ms)
         if settled or waited >= (max(wait_ms, wait_empty_ms) if nothing_new else wait_ms) or \
                 (LAST_NONE[0] and waited >= 2000):
+            if ai_ok and texts and _ai_ready():
+                # Nothing in the list is surely your answer: Claude sees every choice and picks the one that
+                # fits, or none. It only ever gets a choice that is really in the list.
+                choice = _ai_choice(texts)
+                if choice is not None:
+                    cands = _choices(frame, box_id)         # read again: Claude took a while
+                    texts = [c["text"] for c in cands]
+                    took = take(cands, texts, choice, " (Claude)") if choice in texts else None
+                    if took:
+                        LAST_AI[0] = True
+                        return True
+                    if took is False:
+                        return False
+                elif not _ai_ready():
+                    # Claude couldn't answer at all (plan limit, signed out): the rules' own pick, as before
+                    cands = _choices(frame, box_id)
+                    texts = [c["text"] for c in cands]
+                    pick, _ = _rule_pick(alts, texts, picker)
+                    took = take(cands, texts, pick) if pick is not None else None
+                    if took is not None:
+                        return took
             NO_MATCH.append({"wanted": alts[:4], "choices": texts[:60]})
             LAST_FAIL[0], LAST_SEEN[0] = "not found", len(texts)
             return False
@@ -1570,39 +1724,74 @@ NO_SUBMIT_JS = """() => {
 }"""
 
 
-def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None, box_id: str | None = None) -> bool:
+def _search_terms(alts: list[str]) -> list[str]:
+    """What to type into a search list: your answers, then the first part of a long one ('Gurugram' for
+    'Gurugram, India'), since a search often finds nothing for the whole thing."""
+    heads = [a.split(",")[0].strip() for a in alts if "," in a]
+    return list(dict.fromkeys(t for t in list(alts) + heads if t.strip()))
+
+
+def _combobox(frame, box, alts: list[str], enter_ok: bool = False, picker=None, box_id: str | None = None,
+              free_text: bool = False) -> bool:
     """A custom drop-down you type into: type the answer, then click an option only if its text
     really matches. Workday's search boxes show choices only after Enter (enter_ok); Enter is
-    pressed only there, with form submits blocked. If nothing matches, the box is cleared."""
+    pressed only there, with form submits blocked. If nothing matches, the box is cleared.
+    When Claude can pick (Settings), a second round types again the searches that showed choices, and
+    Claude picks from what shows up. free_text: a box we only guessed is a search list (its grey hint says
+    "Search..."): if no list shows up at all, it's a plain box, and your answer is typed in as it is."""
     verify = lambda: _box_picks(frame, box)
+    LAST_TYPED[0] = False
+    terms = _search_terms(alts)
     # A search box (Workday) is typed into without a click first: a click can open its A-to-Z list, and
     # then Enter doesn't search. If the first search shows nothing at all, it's tried once with a click,
     # and the way that showed something is kept for the other spellings.
     mode = None if enter_ok else "click"
-    for value in alts:
-        for how in ([mode] if mode else ["type", "click"]):
-            _close_lists(frame)
-            if how == "type":
+    showed, listed = [], False    # searches whose list had choices (none matched); any list at all
+
+    def search(value: str, how: str, ai_ok: bool = False) -> bool:
+        _close_lists(frame)
+        if how == "type":
+            box.focus(timeout=2000)
+        else:
+            try:
+                box.click(timeout=3000)
+            except Exception:
                 box.focus(timeout=2000)
-            else:
-                try:
-                    box.click(timeout=3000)
-                except Exception:
-                    box.focus(timeout=2000)
-            field = _typing_target(frame, box, box_id)
-            field.fill(value[:60], timeout=3000)
-            frame.wait_for_timeout(600)
-            if enter_ok:                              # Workday searches only after Enter
-                frame.evaluate(NO_SUBMIT_JS)
-                field.press("Enter")
-            if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 0, picker=picker, verify=verify):
+        field = _typing_target(frame, box, box_id)
+        stale = frozenset(c["text"] for c in _choices(frame, box_id))   # what showed before this search
+        field.fill(value[:60], timeout=3000)
+        frame.wait_for_timeout(600)
+        if enter_ok:                              # Workday searches only after Enter
+            frame.evaluate(NO_SUBMIT_JS)
+            field.press("Enter")
+        # Results that come over the network can be slow: wait for new ones (a while, or until they stay)
+        if _choose(frame, [value] + alts, wait_ms=3000 if enter_ok else 2500, picker=picker, verify=verify,
+                   stale=stale, settle_ms=0 if enter_ok else 800, box_id=box_id, ai_ok=ai_ok):
+            return True
+        field.fill("", timeout=2000)
+        return False
+
+    for value in terms:
+        for how in ([mode] if mode else ["type", "click"]):
+            if search(value, how):
                 return True
-            field.fill("", timeout=2000)
             if LAST_NONE[0] or LAST_SEEN[0]:          # it searched (found nothing that fits): keep this way
+                listed = True
+                if LAST_SEEN[0]:
+                    showed.append(value)
                 mode = mode or how
                 break
         mode = mode or "type"
+    # Nothing in their list was surely your answer: Claude looks at what came up (at most two searches)
+    if _ai_ready():
+        for value in showed[:2]:
+            if search(value, mode or "type", ai_ok=True):
+                return True
     _close_lists(frame)
+    if free_text and not listed and terms:
+        box.fill(terms[0][:250], timeout=3000)       # no list at all: a plain box after all
+        LAST_PICK[0], LAST_TYPED[0] = terms[0][:250], True
+        return True
     return False
 
 
@@ -1851,9 +2040,11 @@ ADD_JS = r"""
   const HEAD = 'h1, h2, h3, h4, h5, h6, [role=heading], legend';
   const kindOf = t => {
     t = (t || '').replace(/^\s*add(\s+another)?\s*/i, '');
-    return /work\s*experience|employment/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' :
+    return /work\s*experience|employment|^\s*experience\b/i.test(t) ? 'job' : /education/i.test(t) ? 'edu' :
            /^\s*languages?\b/i.test(t) ? 'lang' : /^\s*websites?\b/i.test(t) ? 'web' : '';
   };
+  // A plain line of text that is only a section's name, in the button's own row (Kula: "Education  [Add]")
+  const NAME = /^\s*(work\s*experience|employment(\s*history)?|experience|education|languages?|websites?)\s*:?\s*$/i;
   // A heading that says nothing about the section: a date's own parts ("From", "To (Actual or Expected)")
   const minor = t => !t || /^(from|to|start|end|dates?|month|year)\b/i.test(t);
   const named = el => { const by = el.getAttribute('aria-labelledby');
@@ -1871,6 +2062,11 @@ ADD_JS = r"""
       const before = [...p.querySelectorAll(HEAD)].filter(h => h.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
         .map(text).filter(h => !minor(h));
       if (before.length) { kind = kindOf(before[before.length - 1]); break; }
+      if (i < 2) {
+        const plain = [...p.querySelectorAll('p, span, div, label, strong')].filter(e => !e.childElementCount &&
+          NAME.test(text(e)) && visible(e) && (e.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        if (plain.length) { kind = kindOf(text(plain[plain.length - 1])); break; }
+      }
     }
     if (!kind) continue;
     b.setAttribute('data-jh-add', kind);
@@ -1878,7 +2074,7 @@ ADD_JS = r"""
   }
   // The blocks already there, by their titles ("Work Experience 2"), wherever the page puts the title:
   // a heading, a plain line of text, or the name a block's area is given (aria-labelledby).
-  const BLOCK = /^(work\s*experience|employment(?:\s*history)?|experience|education|languages?|websites?)\s*(\d+)$/i;
+  const BLOCK = /^(work\s*experience|employment(?:\s*history)?|experience|education|languages?|websites?)\s*#?\s*(\d+)$/i;
   const nums = {job: new Set(), edu: new Set(), lang: new Set(), web: new Set()};
   const note = t => { const m = (t || '').replace(/\s+/g, ' ').trim().match(BLOCK);
                       if (!m) return;
@@ -1981,20 +2177,23 @@ def _upload_took(frame, box, name: str, wait_s: float = 15) -> bool:
     return False
 
 
-def _listbutton(frame, box, alts: list[str], picker=None) -> bool:
-    """A drop-down that is a button: open it, click the matching option, or close it again."""
+def _listbutton(frame, box, alts: list[str], picker=None, box_id: str | None = None) -> bool:
+    """A drop-down that is a button: open it, click the matching option (or the one Claude picks from
+    its choices, when the rules aren't sure), or close it again."""
     _close_lists(frame)
     frame.evaluate(NO_SUBMIT_JS)
     box.click(timeout=3000)
-    if _choose(frame, alts, wait_ms=1500, picker=picker, verify=lambda: _box_picks(frame, box)):
+    if _choose(frame, alts, wait_ms=1500, picker=picker, verify=lambda: _box_picks(frame, box), box_id=box_id,
+               ai_ok=True):
         return True
     frame.page.keyboard.press("Escape")
     return False
 
 
-def _select2(frame, box, alts: list[str], search: list[str], picker=None) -> bool:
+def _select2(frame, box, alts: list[str], search: list[str], picker=None, box_id: str | None = None) -> bool:
     """A Select2 drop-down: open it and click a matching choice. Long lists load by search,
-    so if nothing matches, type each answer into its search box and look again."""
+    so if nothing matches, type each answer into its search box and look again. Then (Settings) Claude
+    picks from what the searches showed, or from the whole list."""
     frame.evaluate(NO_SUBMIT_JS)
     box.evaluate("e => e.scrollIntoView({block: 'center'})")   # away from sticky headers
     try:
@@ -2003,15 +2202,26 @@ def _select2(frame, box, alts: list[str], search: list[str], picker=None) -> boo
         box.focus(timeout=2000)
         box.press("Space")
     verify = lambda: _box_picks(frame, box)
-    if _choose(frame, alts, wait_ms=2000, picker=picker, verify=verify):
+    if _choose(frame, alts, wait_ms=2000, picker=picker, verify=verify, box_id=box_id):
         return True
+    whole_list = LAST_SEEN[0]
+    showed = []
     field = frame.locator(".select2-container--open .select2-search__field").first
     if field.count():
         for value in search:
             field.fill(value[:60], timeout=2000)
-            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker, verify=verify):
+            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker, verify=verify, box_id=box_id):
+                return True
+            if LAST_SEEN[0]:
+                showed.append(value)
+        for value in (showed[:2] if _ai_ready() else []):
+            field.fill(value[:60], timeout=2000)
+            if _choose(frame, [value] + alts, wait_ms=2500, picker=picker, verify=verify, box_id=box_id, ai_ok=True):
                 return True
         field.fill("", timeout=2000)
+    if _ai_ready() and whole_list and not showed:    # a short list with no search: Claude sees all of it
+        if _choose(frame, alts, wait_ms=1500, picker=picker, verify=verify, box_id=box_id, ai_ok=True):
+            return True
     frame.page.keyboard.press("Escape")
     return False
 
@@ -2163,10 +2373,100 @@ WANT_JS = "() => document.documentElement.getAttribute('data-jh-want')"
 def _open_and_pick(frame, a: dict, box, alts: list[str], search: list[str], picker=None) -> bool:
     """Pick from a drop-down whose choices show only after it opens, whatever kind it is."""
     if a["kind"] == "combobox":
-        return _combobox(frame, box, search, enter_ok=bool(a.get("prompt")), picker=picker, box_id=a.get("id"))
+        return _combobox(frame, box, search, enter_ok=bool(a.get("prompt")), picker=picker, box_id=a.get("id"),
+                         free_text=bool(a.get("search")))
     if a["kind"] == "select2":
-        return _select2(frame, box, alts, search, picker=picker)
-    return _listbutton(frame, box, alts, picker=picker)
+        return _select2(frame, box, alts, search, picker=picker, box_id=a.get("id"))
+    return _listbutton(frame, box, alts, picker=picker, box_id=a.get("id"))
+
+
+# Not a place: a list of cities never gets a near look-alike for these ("Remote, Oregon" is not "Remote")
+NOT_A_PLACE = re.compile(r"^\s*(remote|anywhere|work\s*from\s*home|wfh|hybrid|online|virtual)\b", re.I)
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+          "november", "december"]
+
+
+def _not_a_place_pick(value: str, texts: list[str]) -> str | None:
+    """'Remote' in a list: the choice that says just that, else the only one that holds the word and isn't a
+    place ('Fully Remote' yes; 'Remote, Oregon, United States' no: a place has commas)."""
+    nv = _norm(value)
+    same = next((t for t in texts if _norm(t) == nv), None)
+    if same or not nv:
+        return same
+    hits = [t for t in texts if "," not in t and f" {nv} " in f" {_norm(t)} "]
+    return hits[0] if len(hits) == 1 else None
+
+# The date picker many React sites use (react-datepicker): what it shows now.
+RDP_JS = """() => {
+  const vis = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+  const pop = [...document.querySelectorAll('.react-datepicker')].filter(vis).pop();
+  if (!pop) return null;
+  const head = pop.querySelector('.react-datepicker-year-header, .react-datepicker__current-month');
+  return {mode: pop.querySelector('.react-datepicker__month-text') ? 'month' :
+                pop.querySelector('.react-datepicker__year-text') ? 'year' : 'day',
+          head: head ? head.textContent.trim() : '',
+          years: [...pop.querySelectorAll('.react-datepicker__year-text')].map(e => e.textContent.trim())};
+}"""
+
+
+def _rdp_date(frame, box, value: str) -> str:
+    """Pick a month (or a year) in a react-datepicker pop-up: open it, go to the year, click the month.
+    Typing doesn't work there: the box empties itself when you leave it. Returns "" when it went in,
+    else why not (shown on the box)."""
+    m = re.fullmatch(r"\s*(\d{1,2})\s*[/\-.]\s*(\d{4})\s*", value) or re.fullmatch(r"\s*(\d{4})\s*", value)
+    if not m:
+        return "this date isn't month and year"
+    month, year = (int(m.group(1)), int(m.group(2))) if m.lastindex == 2 else (None, int(m.group(1)))
+    box.scroll_into_view_if_needed(timeout=3000)
+    box.click(timeout=3000)
+    frame.wait_for_timeout(400)
+    state = frame.evaluate(RDP_JS)
+    pop = ".react-datepicker"
+
+    def close(why: str) -> str:
+        frame.page.keyboard.press("Escape")
+        return why
+    if not state:
+        return close("its date picker didn't open")
+    if state["mode"] == "day":
+        return close("this date box wants the day too, and your Profile doesn't have it")
+    if state["mode"] == "month" and month is None:
+        return close("this date box needs a month too, and your Profile has only the year")
+    if state["mode"] == "month" and not 1 <= month <= 12:
+        return close("this date isn't month and year")
+    for _ in range(80):              # to the right year (a page of years at a time in the year picker)
+        state = frame.evaluate(RDP_JS) or {}
+        if state.get("mode") == "year":
+            shown = [int(y) for y in state.get("years") or [] if y.isdigit()]
+            if not shown or min(shown) <= year <= max(shown):
+                break
+            back = year < min(shown)
+        else:
+            head = re.search(r"\d{4}", state.get("head") or "")
+            if not head or int(head.group(0)) == year:
+                break
+            back = year < int(head.group(0))
+        arrow = frame.locator(f"{pop} .react-datepicker__navigation--{'previous' if back else 'next'}").last
+        if not arrow.count() or arrow.is_disabled():
+            return close(f"its date picker doesn't go to {year}")
+        arrow.click(timeout=2000)
+        frame.wait_for_timeout(150)
+    if state.get("mode") == "year":
+        cell = frame.locator(f"{pop} .react-datepicker__year-text").filter(has_text=re.compile(rf"^\s*{year}\s*$")).last
+    else:
+        cell = frame.locator(f"{pop} .react-datepicker__month-text.react-datepicker__month-{month - 1}").last
+        if not cell.count():
+            cell = frame.locator(f"{pop} .react-datepicker__month-text").filter(
+                has_text=re.compile(rf"^\s*{MONTHS[month - 1][:3]}", re.I)).last
+    if not cell.count() or (cell.get_attribute("aria-disabled") or "") == "true":
+        return close(f"its date picker doesn't let you pick {value}")
+    cell.click(timeout=3000)
+    frame.wait_for_timeout(300)
+    if str(year) not in box.input_value(timeout=2000):
+        return close("the site didn't keep the date")
+    if frame.evaluate(RDP_JS):
+        frame.page.keyboard.press("Escape")
+    return ""
 
 
 def _tick(box) -> None:
@@ -2195,26 +2495,51 @@ def apply_actions(frame, fields: list[dict], actions: list[dict], stop=None) -> 
             if a["kind"] in ("combobox", "listbutton", "select2"):
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 alts = a.get("alts") or [a["value"]]
-                if a.get("key") == "college":
-                    # Search with the names, then with single words like "Raipur", but only ever pick
-                    # an option that is really your university (never "Raipur Institute of Technology").
-                    names = alts
-                    picker = lambda texts, ns=names: pick_school(ns, texts)
-                    terms = names + _school_search_words(names)
-                    ok = _open_and_pick(frame, a, box, names, terms, picker)
-                    if not ok:                               # not in their list: pick "Other" / "Not Listed"
-                        ok = _open_and_pick(frame, a, box, NOT_LISTED, NOT_LISTED)
-                elif a.get("picker") == "field":             # field of study: the same subject, never another
-                    ok = _open_and_pick(frame, a, box, alts, alts, lambda texts, v=a["value"]: pick_field(v, texts))
-                else:
-                    ok = _open_and_pick(frame, a, box, alts, alts)
+                # What Claude needs to pick from the list for you, when the rules aren't sure (see _choose)
+                PICK_CONTEXT[0] = {"question": a["label"], "block": a.get("where") or "",
+                                   "block_is": a.get("block_is") or "",
+                                   "wanted": list(dict.fromkeys([a["value"]] + list(alts)))[:6]}
+                LAST_AI[0] = LAST_TYPED[0] = False
+                LAST_FAIL[0] = ""
+                try:
+                    if a.get("key") == "college":
+                        # Search with the names, then with single words like "Raipur", but only ever pick
+                        # an option that is really your university (never "Raipur Institute of Technology").
+                        names = alts
+                        picker = lambda texts, ns=names: pick_school(ns, texts)
+                        terms = names + _school_search_words(names)
+                        ok = _open_and_pick(frame, a, box, names, terms, picker)
+                        if not ok:                           # not in their list: pick "Other" / "Not Listed"
+                            PICK_CONTEXT[0] = None
+                            ok = _open_and_pick(frame, a, box, NOT_LISTED, NOT_LISTED)
+                    elif a.get("picker") == "field":         # field of study: the same subject, never another
+                        ok = _open_and_pick(frame, a, box, alts, alts,
+                                            lambda texts, v=a["value"]: pick_field(v, texts))
+                    elif NOT_A_PLACE.match(a["value"] or "") and (
+                            a.get("key") in ("location", "city", "edu_location")
+                            or re.search(r"\b(location|city|town|place)\b", a["label"], re.I)):
+                        # "Remote" in a list of places: only a choice that says just that, or "Fully Remote",
+                        # never a town ("Remote, Oregon, United States"), and no near pick by Claude either
+                        PICK_CONTEXT[0] = None
+                        a["not_place"] = True
+                        ok = _open_and_pick(frame, a, box, alts, alts,
+                                            lambda texts, v=a["value"]: _not_a_place_pick(v, texts))
+                    else:
+                        ok = _open_and_pick(frame, a, box, alts, alts)
+                finally:
+                    PICK_CONTEXT[0] = None
                 if ok:
                     done += 1
                     a["picked"] = LAST_PICK[0]
+                    a["ai_pick"], a["typed"] = LAST_AI[0], LAST_TYPED[0]
                     if a.get("picker") == "field" and _field_words(LAST_PICK[0]) != _field_words(a["value"]):
                         a["approx"] = True                   # the closest choice in their list
                 else:
                     missed.append(a["label"])
+                    a["fail_why"] = "the site didn't keep the choice" if LAST_FAIL[0] in ("not kept", "changed") \
+                        else f"your answer is {a['value'][:30]}, and their list only has towns and cities" \
+                        if a.get("not_place") else "none of the choices in their list fit your answer" + \
+                        (f" ({a['value'][:60]})" if a.get("value") else "")
                 continue
             if a["kind"] == "skills":
                 refused, picked, broken = [], [], []
@@ -2272,6 +2597,12 @@ def apply_actions(frame, fields: list[dict], actions: list[dict], stop=None) -> 
                         if after is not None and _same_phone_with_prefix(after, a["value"]):
                             missed.append(f"{a['label']} (the site keeps adding a 0 or +91 in front)")
                             continue
+                elif a["kind"] == "date" and by_id.get(a["id"], {}).get("picker") == "rdp":
+                    if a.get("replace") or not box.input_value(timeout=2000).strip():
+                        why = _rdp_date(frame, box, a["value"])   # a month picker: clicked, never typed
+                        if why:
+                            a["fail_why"] = why
+                            raise RuntimeError(why)
                 elif a["kind"] == "date" and (a.get("replace") or not box.input_value(timeout=2000).strip()):
                     # Date parts want real key presses. No click: Workday lays a cover over these boxes,
                     # so focus the box itself and type (after clearing what the site put there).
@@ -2326,7 +2657,9 @@ def _typed_entry(a: dict, f: dict) -> dict:
     if a.get("value") == "uncheck":
         value = "unticked"
     how = (a.get("from") or "") + (" (replaced what the site had)" if a.get("replace") else "") + \
-        (" (the closest choice in their list)" if a.get("approx") else "")
+        (" (the closest choice in their list)" if a.get("approx") else "") + \
+        (" (Claude picked it from their list)" if a.get("ai_pick") else "") + \
+        (" (typed in: no list showed up)" if a.get("typed") else "")
     return {"label": " ".join((a.get("label") or "").split())[:120], "section": (f.get("section") or "")[:40],
             "value": str(value or "")[:3000 if a["kind"] == "skills" else 200], "from": how}
 
@@ -2403,6 +2736,18 @@ def run(job_id: int) -> str:
         values_file = PAGES_DIR / f"job-{int(job_id)}.values.json"
         pending, asked_ids, ai_cache, for_claude = {}, set(), {}, []
         ai_filled, ai_problem = [], [""]
+
+        def list_help(ctx: dict, choices: list[str]) -> str | None:
+            """Claude picks from a list's real choices (formai.pick). If Claude can't answer (plan limit,
+            signed out), the filler stops asking it for the rest of this window: no waiting on every list."""
+            try:
+                return formai.pick(conn, job, s, ctx, choices)
+            except ai.AIError as e:
+                ai_problem[0] = f" Claude couldn't help this time: {e}"
+                LIST_HELP[0] = None
+                return None
+        lists_by_ai = list_help if s["form_ai"] and s.get("form_ai_lists", True) else None
+        LIST_HELP[0] = lists_by_ai
         # paused: you pressed Pause. resume_in: the site showed your resume (on any step of this window), so
         # an upload box whose question can't be read is never guessed to be the resume box after that.
         state = {"pending_since": None, "swept": True, "paused": False, "resume_in": False}
@@ -2497,10 +2842,12 @@ def run(job_id: int) -> str:
             for u in un:
                 if result.get(u) != "filled" or u not in labels:
                     result[u] = "unanswered"
-            acted = {a["id"]: ("failed" if a["label"] in missed else a["from"].split(" #")[0]) for a in actions}
+            acted = {a["id"]: ("failed" if a["label"] in missed else a["from"].split(" #")[0]
+                               + (" (Claude picked)" if a.get("ai_pick") else "")) for a in actions}
             seen_boxes.extend({k: by_id[i].get(k) for k in ("label", "kind", "section", "auto", "role", "required",
                                                             "prompt", "uxi", "around")}
                               | ({"multiple": True} if by_id[i].get("multiple") else {})
+                              | {k: by_id[i][k] for k in ("search", "picker") if by_id[i].get(k)}
                               | {"page": page_url, "had_value": bool(by_id[i].get("filled")),
                                  "outcome": acted.get(i, "unanswered" if by_id[i]["label"] in un else "-")}
                               for i in by_id)
@@ -2582,6 +2929,17 @@ def run(job_id: int) -> str:
                     got += n
                     actions = [a for a in actions if not a.get("skipped")]   # Pause came: these wait for Resume
                     keep(fid, fields, actions, un, missed, page_url)
+                    # Choices Claude picked from a list: a yellow outline, like every box Claude filled
+                    by_ai = [a for a in actions if a.get("ai_pick") and a["label"] not in missed]
+                    if by_ai:
+                        ai_filled.extend(a["label"] for a in by_ai)
+                        try:
+                            frame.evaluate(MARK_JS, [a["id"] for a in by_ai])
+                        except Exception:
+                            pass
+                    for a in actions:                  # why a list or a date box is still empty (red outline)
+                        if a["label"] in missed and a.get("fail_why"):
+                            why_boxes[(fid, a["id"])] = (frame, a["label"], a["fail_why"])
                     for a in actions:
                         if a["kind"] == "skills" and a.get("picked"):
                             no_replace.add(("skills", a["label"]))
@@ -2591,7 +2949,8 @@ def run(job_id: int) -> str:
                     for a in actions:
                         if a["label"] in missed and a["kind"] in ("listbutton", "select2", "combobox") \
                                 and a.get("key") not in ("college", "form_skills"):
-                            for_claude.extend(f for f in fields if f["id"] == a["id"])
+                            for_claude.extend(f | ({"block_is": a["block_is"]} if a.get("block_is") else {})
+                                              for f in fields if f["id"] == a["id"])
                     for f in for_claude:
                         if s["form_ai"] and formai.askable(f) and (fid, f["id"]) not in asked_ids:
                             pending[(fid, f["id"])] = (frame, f)
@@ -2765,6 +3124,7 @@ def run(job_id: int) -> str:
                     data["prof"], data["saved"] = profile_store.get_all(conn), answer_bank.all_answers(conn)
                     retried.clear()
                     asked_ids.clear()
+                    LIST_HELP[0] = lists_by_ai                 # Claude may pick from lists again
                     for k in [k for k, v in ai_cache.items() if v is None]:
                         del ai_cache[k]
                     deadline = time.time() + WAIT_FOR_YOU
@@ -2786,6 +3146,7 @@ def run(job_id: int) -> str:
                     show_review()
         finally:
             SKILL_HELP[0] = None
+            LIST_HELP[0] = PICK_CONTEXT[0] = None
             _save_session(ctx)
             try:
                 ctx.close()
