@@ -478,6 +478,109 @@ def test_cover_letter_goes_into_general_attachments_box(tmp_path):
     assert {a["id"] for a in actions if a["kind"] == "file"} == {"r"}
 
 
+WORKDAY_RESUME_BOX = {"id": "w", "kind": "file", "multiple": True,
+                      "label": "Upload a file (5MB max)* attachments FileUpload formField Resume/CV"}
+
+
+def _files(actions):
+    return [(a["id"], a["from"], [x["from"] for x in a.get("also") or []]) for a in actions if a["kind"] == "file"]
+
+
+def test_no_cover_letter_box_then_it_goes_next_to_the_resume(tmp_path):
+    """Workday's My Experience page: one Resume/CV box that takes many files, no cover letter box."""
+    cover = tmp_path / "cover.pdf"
+    cover.write_bytes(b"%PDF cover")
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF resume")
+    box = [WORKDAY_RESUME_BOX]
+
+    def run(fields=box, **k):
+        k.setdefault("resume_shown", True)
+        return _files(formfill.plan(fields, PROFILE, [], "", "A", "B", 0.6, True, resume, cover, **k)[0])
+
+    # The resume is already listed there (from the first page): the cover letter is added on its own
+    assert run() == [("w", "cover letter file", [])]
+    # Nothing in yet: both go in together, so neither one takes the other's place
+    acts = formfill.plan(box, PROFILE, [], "", "A", "B", 0.6, True, resume, cover)[0]
+    assert _files(acts) == [("w", "resume", ["cover letter file"])]
+    assert acts[0]["also"][0]["file_name"] == "Ravi_Kumar_Verma_Cover_Letter.pdf"
+    # Already added, or switched off in Settings: not again
+    assert run(cover_done=True) == []
+    assert run(cover_with_resume=False) == []
+    # A box for one file only (Greenhouse's Resume/CV "Attach"): the cover letter would replace the resume
+    single = [WORKDAY_RESUME_BOX | {"multiple": False}]
+    assert run(single) == []
+    assert run(single, resume_shown=False) == [("w", "resume", [])]
+    green = [{"id": "g", "kind": "file", "multiple": False, "label": "Resume/CV Attach resume"}]
+    assert run(green) == []
+    # Workday's first page (it reads the resume to fill the form): never the cover letter
+    autofill = [{"id": "u", "kind": "file", "multiple": True, "label": "Upload either DOC, DOCX, HTML, PDF, or "
+                 "TXT file types (5MB max) resumeUpload formField applyFlowAutoFillPage"}]
+    assert run(autofill, resume_shown=False) == [("u", "resume", [])]
+    # The form has its own cover letter box, or a general Attachments box: the cover letter goes there instead
+    own = box + [{"id": "c", "kind": "file", "label": "Cover letter"}]
+    assert run(own, resume_shown=False) == [("w", "resume", []), ("c", "cover letter file", [])]
+    general = box + [{"id": "a", "kind": "file", "label": "Select a file AttachedFilesBlock uploadedFile Attachments"}]
+    assert run(general, resume_shown=False) == [("w", "resume", []), ("a", "cover letter file", [])]
+    # No cover letter made: nothing extra
+    acts = formfill.plan(box, PROFILE, [], "", "A", "B", 0.6, True, resume, None, resume_shown=True)[0]
+    assert _files(acts) == []
+
+
+MANY_FILES_PAGE = """<!doctype html><html><body><main>
+<div data-automation-id="attachments-FileUpload"><h3>Resume/CV</h3>
+  <input type="file" id="attachments" multiple></div>
+<section><h3>Your photo</h3><label for="one">Photo</label><input type="file" id="one"></section>
+<ul id="listed"></ul>
+<div id="wd" data-automation-id="attachments-FileUpload"><h3>Resume/CV</h3>
+  <input type="file" id="wd-attachments" multiple></div>
+<script>
+// Like Workday: each file is taken, listed by name, and the box is emptied again
+document.getElementById('wd-attachments').addEventListener('change', e => {
+  for (const f of e.target.files) { const li = document.createElement('li'); li.textContent = f.name;
+    document.getElementById('listed').appendChild(li); }
+  e.target.value = '';
+});
+</script></main></body></html>"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("playwright") is None
+                    or not any(Path.home().joinpath(".cache/ms-playwright").glob("chromium*")),
+                    reason="Playwright browser not installed")
+def test_cover_letter_next_to_resume_in_a_real_browser(tmp_path):
+    from playwright.sync_api import sync_playwright
+    page_file = tmp_path / "many.html"
+    page_file.write_text(MANY_FILES_PAGE)
+    cover = tmp_path / "cover.pdf"
+    cover.write_bytes(b"%PDF cover")
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF resume")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(page_file.as_uri())
+        fields = page.evaluate(formfill.READ_FIELDS_JS, "jh1x")
+        files = [f for f in fields if f["kind"] == "file"]
+        assert [f["multiple"] for f in files] == [True, False, True]
+        assert "attachments" in files[0]["label"] and "Resume/CV" in files[0]["label"]
+        # A plain box for many files: resume and cover letter together, both stay in it
+        actions = formfill.plan(files[:2], PROFILE, [], "", "A", "B", 0.6, True, resume, cover)[0]
+        filled, missed = formfill.apply_actions(page, fields, actions)
+        assert missed == []
+        assert page.eval_on_selector("#attachments", "e => [...e.files].map(f => f.name)") == [
+            "Ravi_Kumar_Verma_Resume.pdf", "Ravi_Kumar_Verma_Cover_Letter.pdf"]
+        assert page.eval_on_selector("#one", "e => e.files.length") == 0          # the photo box: left alone
+        # Workday-like box, resume already listed from the first page: the cover letter joins it
+        page.evaluate("document.getElementById('listed').innerHTML = '<li>Ravi_Kumar_Verma_Resume.pdf</li>'")
+        actions = formfill.plan(files[2:], PROFILE, [], "", "A", "B", 0.6, True, resume, cover,
+                                resume_done=True, resume_shown=True)[0]
+        filled, missed = formfill.apply_actions(page, fields, actions)
+        assert missed == []
+        assert page.inner_text("#listed").split("\n") == ["Ravi_Kumar_Verma_Resume.pdf",
+                                                          "Ravi_Kumar_Verma_Cover_Letter.pdf"]
+        browser.close()
+
+
 def test_resume_already_attached_then_cover_letter_goes_in_attachments(tmp_path):
     """Taleo's later page has only an Attachments box, and the resume is already in it."""
     cover = tmp_path / "cover.pdf"

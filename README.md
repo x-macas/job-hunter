@@ -124,6 +124,9 @@ It never presses Next or Submit. The aim is every box filled; I read them and re
 1. **Rules and my saved answers** fill what they know: Profile details, past jobs, college, languages,
    links, skills, resume and cover letter uploads (never a second copy), and drop-downs and boxes of many
    kinds: Workday, Select2/Avature, plain lists, ARIA widgets, rich-text editors, boxes inside web components.
+   When a form has no cover letter box, the cover letter goes into a general Attachments box, or next to the
+   resume in a Resume/CV box that takes many files (like Workday's). Never in a box for one file, where it
+   would replace the resume. Settings can turn this off.
    On Workday it presses Add under Work Experience, Education, Languages and Websites.
 2. **Consent ticks** ("I agree", "I acknowledge") are ticked too, and listed on the Apply page (Settings can
    turn this off). Cookie switches and robot-trap boxes are never touched.

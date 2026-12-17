@@ -23,7 +23,9 @@ How a box is filled, in order:
 1. Your Profile (name, email, phone, links, college, past jobs, skills...).
 2. Your saved Answers, when the question is close enough (Settings).
 3. The cover note, for a "cover letter" box. If the form wants a cover letter
-   file, the note is made into a PDF (coverfile.py) and attached.
+   file, the note is made into a PDF (coverfile.py) and attached. With no box for
+   it, the PDF goes into a general Attachments box, or next to the resume in a
+   Resume/CV box that takes many files (Workday), never in place of the resume.
 4. Claude (formai.py), for whatever is still empty once the page stops changing.
    It gets no tools; our code checks each answer. Its boxes get a yellow outline.
 What's still empty is listed on the Apply page, so you can save an answer for next time.
@@ -693,9 +695,12 @@ def _section_value(sec, label: str, prof: dict, pv: dict, bmap: dict | None = No
 def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, role: str,
          min_score: float, have_resume: bool, resume_path=None,
          cover_file=None, cover_done=False, resume_done=False, ask=None, tick_consent=False,
-         resume_shown=False, why=None, context=None, no_replace=None) -> tuple[list[dict], list[str], list[str]]:
+         resume_shown=False, why=None, context=None, no_replace=None,
+         cover_with_resume=True) -> tuple[list[dict], list[str], list[str]]:
     """fields: [{id, label, kind, options, required}] read from the page.
     cover_done: the cover letter already went into a general Attachments box earlier, so don't add it twice.
+    cover_with_resume: when the form has no cover letter box and no general Attachments box, the cover
+    letter goes into the resume box as a second file, if that box takes more than one file (Settings).
     resume_done: the resume is already attached (this run, or the page already lists it), so an unnamed
     upload box is not guessed to be the resume box.
     ask: if a list is given, the boxes no rule or saved answer could fill are added to it (for Claude),
@@ -732,6 +737,19 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
                            and not SPECIFIC_FILE.search(f.get("label") or "")
                            and not (len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known)),
                           None)
+    # No box for it at all: a resume box that is also an attachments box and takes more than one file
+    # (Workday's "Resume/CV") gets the cover letter next to the resume. Never a box for one file only:
+    # there the cover letter would take the resume's place.
+    cover_extra = None
+    if cover_file and cover_with_resume and not cover_done and not cover_box_known and cover_spot is None:
+        cover_extra = next((f for f in fields if f.get("kind") == "file" and f.get("multiple")
+                            and RESUME.search(f.get("label") or "") and ATTACH_FILE.search(f.get("label") or "")
+                            and not SPECIFIC_FILE.search(f.get("label") or "")), None)
+
+    def cover_action(f, label):
+        return {"id": f["id"], "kind": "file", "value": str(cover_file), "from": "cover letter file",
+                "label": label, "file_name": upload_name(prof.get("full_name", ""), "Cover_Letter")}
+
     block = ""          # the unnumbered Experience / Education block we're in (see LOOSE_JOB)
     for f in fields:
         label = " ".join((f.get("label") or "").split())[:LABEL_MAX]
@@ -742,14 +760,19 @@ def plan(fields: list[dict], prof: dict, saved, cover_note: str, company: str, r
             plain = len(plain_uploads) == 1 and f is plain_uploads[0] and not resume_box_known
             if (RESUME.search(label) or plain) and have_resume:
                 if resume_shown:
-                    continue              # your resume is already on this page: no second copy
-                actions.append({"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
-                                "from": "resume", "label": label,
-                                "file_name": upload_name(prof.get("full_name", ""), "Resume")})
+                    # Your resume is already on this page: no second copy. The page lists the files it
+                    # took, so the cover letter can be added on its own and the resume stays.
+                    if f is cover_extra:
+                        actions.append(cover_action(f, label))
+                    continue
+                act = {"id": f["id"], "kind": "file", "value": str(resume_path or RESUME_PATH),
+                       "from": "resume", "label": label,
+                       "file_name": upload_name(prof.get("full_name", ""), "Resume")}
+                if f is cover_extra:      # both files in one go, so neither one replaces the other
+                    act["also"] = [cover_action(f, label)]
+                actions.append(act)
             elif (COVER.search(label) or f is cover_spot) and cover_file:
-                actions.append({"id": f["id"], "kind": "file", "value": str(cover_file),
-                                "from": "cover letter file", "label": label,
-                                "file_name": upload_name(prof.get("full_name", ""), "Cover_Letter")})
+                actions.append(cover_action(f, label))
             elif f.get("required"):
                 unanswered.append(label)
                 why[f["id"]] = "there's no file for this box"
@@ -1197,6 +1220,7 @@ READ_FIELDS_JS = r"""
               value: ['text', 'textarea', 'combobox', 'date'].includes(kind)
                 ? (el.value || '').slice(0, kind === 'textarea' ? 2000 : 150) : '',
               auto: auto.slice(0, 80), role, itype: (el.getAttribute('type') || '').toLowerCase(),
+              multiple: kind === 'file' && !!el.multiple,   // an upload box that takes more than one file
               uxi: el.getAttribute('data-uxi-widget-type') || '', around: autoChain(el)});
   }
   return out;
@@ -2191,10 +2215,12 @@ def apply_actions(frame, fields: list[dict], actions: list[dict]) -> tuple[int, 
             else:
                 box = frame.locator(f'[data-jh="{a["id"]}"]')
                 if a["kind"] == "file":
-                    path = Path(a["value"])
-                    box.set_input_files({"name": a.get("file_name") or path.name, "mimeType": "application/pdf",
-                                         "buffer": path.read_bytes()}, timeout=5000)
-                    if not _upload_took(frame, box, a.get("file_name") or path.name):   # check it really went in
+                    # One file, or the resume plus the cover letter together ("also") in a box for many files
+                    parts = [a] + list(a.get("also") or [])
+                    files_in = [{"name": p.get("file_name") or Path(p["value"]).name, "mimeType": "application/pdf",
+                                 "buffer": Path(p["value"]).read_bytes()} for p in parts]
+                    box.set_input_files(files_in[0] if len(files_in) == 1 else files_in, timeout=5000)
+                    if not _upload_took(frame, box, files_in[0]["name"]):   # check it really went in
                         raise RuntimeError("file not attached")
                 elif a["kind"] == "select":
                     box.select_option(label=a["value"], timeout=3000)
@@ -2270,7 +2296,8 @@ def _open(page, url: str) -> None:
 
 def _typed_entry(a: dict, f: dict) -> dict:
     """One line for the Apply page's 'what went into each box' list. Only what the filler put in."""
-    value = a.get("file_name") if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
+    value = ", ".join([a.get("file_name") or ""] + [x["file_name"] for x in a.get("also") or []]) \
+        if a["kind"] == "file" else "ticked" if a["kind"] == "checkbox" else \
         a.get("picked") or (", ".join(a["alts"][:12]) if a["kind"] == "skills" else a.get("value"))
     if a.get("value") == "uncheck":
         value = "unticked"
@@ -2400,6 +2427,8 @@ def run(job_id: int) -> str:
                 result[a["label"]] = "filled" if ok else "missed"
                 if a["kind"] == "file":
                     files[a["file_name"]] = ok
+                    for extra_file in a.get("also") or []:     # the cover letter that went in with the resume
+                        files[extra_file["file_name"]] = ok
                 if ok:
                     done_ids.add((fid, a["id"]))
                     failed_ids.discard((fid, a["id"]))
@@ -2421,6 +2450,7 @@ def run(job_id: int) -> str:
             acted = {a["id"]: ("failed" if a["label"] in missed else a["from"].split(" #")[0]) for a in actions}
             seen_boxes.extend({k: by_id[i].get(k) for k in ("label", "kind", "section", "auto", "role", "required",
                                                             "prompt", "uxi", "around")}
+                              | ({"multiple": True} if by_id[i].get("multiple") else {})
                               | {"page": page_url, "had_value": bool(by_id[i].get("filled")),
                                  "outcome": acted.get(i, "unanswered" if by_id[i]["label"] in un else "-")}
                               for i in by_id)
@@ -2482,7 +2512,8 @@ def run(job_id: int) -> str:
                                            resume_done=bool(files.get(resume_name)) or shown
                                            or _lists_attached_file(fields),
                                            ask=for_claude, tick_consent=s["form_tick_consent"], resume_shown=shown,
-                                           why=why_now, context=everything, no_replace=no_replace)
+                                           why=why_now, context=everything, no_replace=no_replace,
+                                           cover_with_resume=s["form_cover_with_resume"])
                     labels_by_id = {f["id"]: " ".join((f.get("label") or "").split()) for f in fields}
                     for bid, reason in why_now.items():
                         if not s["form_ai"]:
