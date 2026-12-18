@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from .config import DATA_DIR
 
@@ -28,8 +29,17 @@ class AIError(Exception):
     """Claude couldn't answer (plan limit reached, logged out, timeout...)."""
 
 
+def claude_path() -> str | None:
+    """Where the claude command is. Looks in ~/.local/bin too, since a service can start with a bare PATH."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    home = Path.home() / ".local" / "bin" / "claude"
+    return str(home) if os.access(home, os.X_OK) else None
+
+
 def available() -> bool:
-    return shutil.which("claude") is not None
+    return claude_path() is not None
 
 
 def ask_json(system: str, prompt: str, schema: dict, model: str = "haiku",
@@ -42,7 +52,7 @@ def ask_json(system: str, prompt: str, schema: dict, model: str = "haiku",
     os.chmod(SANDBOX, 0o700)
 
     command = [
-        "claude", "-p",
+        claude_path(), "-p",
         "--tools", "",
         "--strict-mcp-config",
         "--setting-sources", "",

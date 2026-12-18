@@ -3,6 +3,7 @@ Description=job-hunter website (http://127.0.0.1:8000)
 
 [Service]
 WorkingDirectory=%h/job-hunter
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/job-hunter/.venv/bin/python -B run.py
 Restart=on-failure
 RestartSec=5
